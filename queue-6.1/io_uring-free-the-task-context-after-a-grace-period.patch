@@ -1,0 +1,88 @@
+From 8eb9cf456aa1938d50739ca4a78854dbeccccd5a Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Sat, 5 Dec 2026 23:10:06 +0000
+Subject: io_uring: free the task context after a grace period
+
+From: Chris Mason <mason@kernel.org>
+
+Commit 9f5315d3f4368590c9fe06d4313b7247470bcf15 upstream.
+
+A task other than the owner can free a request, io_ring_exit_work()
+running the local task_work of a DEFER_TASKRUN ring for example, or
+io_do_iopoll() reaping completions. io_put_task() then takes the else
+branch:
+
+    percpu_counter_sub(&tctx->inflight, 1);
+    if (unlikely(atomic_read(&tctx->in_cancel)))
+            wake_up(&tctx->wait);
+    put_task_struct(tctx->task);
+
+The first line is what lets the owner leave io_uring_cancel_generic(),
+and on exec it frees the tctx right after. Nothing holds that off for
+the remaining three lines, the task reference only covers a tctx freed
+along with the task_struct. It used to work out because
+io_uring_del_tctx_node() took the uring_lock that the freeing side holds
+across io_put_task(), until that moved to tctx_lock.
+
+Free the tctx with kfree_rcu(), and enter an RCU read section in
+io_put_task() before the count is dropped.
+
+Fixes: 5623eb1ed035 ("io_uring/tctx: add separate lock for list of tctx's in ctx")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+[axboe: 6.1 drops the count in __io_put_task() and has no guard(), use
+rcu_read_lock() and rcu_read_unlock() there]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ include/linux/io_uring_types.h | 3 +++
+ io_uring/io_uring.c            | 2 ++
+ io_uring/tctx.c                | 2 +-
+ 3 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/io_uring_types.h b/include/linux/io_uring_types.h
+index 13def71c956fe..93d9e8130b5aa 100644
+--- a/include/linux/io_uring_types.h
++++ b/include/linux/io_uring_types.h
+@@ -62,6 +62,9 @@ struct io_uring_task {
+ 	atomic_t			inflight_tracked;
+ 	struct percpu_counter		inflight;
+ 
++	/* the tctx is freed after a grace period, see io_put_task() */
++	struct rcu_head			rcu;
++
+ 	struct { /* task_work */
+ 		struct llist_head	task_list;
+ 		struct callback_head	task_work;
+diff --git a/io_uring/io_uring.c b/io_uring/io_uring.c
+index 1434e3a3d658e..75e92f581f61c 100644
+--- a/io_uring/io_uring.c
++++ b/io_uring/io_uring.c
+@@ -692,10 +692,12 @@ void __io_put_task(struct task_struct *task, int nr)
+ {
+ 	struct io_uring_task *tctx = task->io_uring;
+ 
++	rcu_read_lock();
+ 	percpu_counter_sub(&tctx->inflight, nr);
+ 	if (unlikely(atomic_read(&tctx->in_idle)))
+ 		wake_up(&tctx->wait);
+ 	put_task_struct_many(task, nr);
++	rcu_read_unlock();
+ }
+ 
+ void io_task_refs_refill(struct io_uring_task *tctx)
+diff --git a/io_uring/tctx.c b/io_uring/tctx.c
+index eb4f4ec2f7a34..daba0a2c4ec25 100644
+--- a/io_uring/tctx.c
++++ b/io_uring/tctx.c
+@@ -65,7 +65,7 @@ void __io_uring_free(struct task_struct *tsk)
+ 	WARN_ON_ONCE(tctx->cached_refs);
+ 
+ 	percpu_counter_destroy(&tctx->inflight);
+-	kfree(tctx);
++	kfree_rcu(tctx, rcu);
+ 	tsk->io_uring = NULL;
+ }
+ 
+-- 
+2.53.0
+
