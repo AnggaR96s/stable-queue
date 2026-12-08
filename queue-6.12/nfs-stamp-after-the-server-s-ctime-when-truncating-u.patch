@@ -1,0 +1,75 @@
+From 41665c66a4e23045043ca913d8e504c3f5cdb1d8 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Mon, 9 Nov 2026 15:44:48 -0500
+Subject: NFS: stamp after the server's ctime when truncating under delegated
+ times
+
+From: Jeff Layton <jlayton@kernel.org>
+
+[ Upstream commit f13110f9cfb95a09d286eee561adc96c6a02664f ]
+
+A size-changing SETATTR always has the server stamp c/mtime
+(__nfsd_setattr(), per RFC 5661 section 18.30.4). With delegated
+timestamps the client discards the reply's ctime and stamps its own in
+nfs_vmtruncate(), clamped only against its cached ctime. A coarse client
+stamp can still land before the server's, which then won't move ctime
+back when the holder returns its times, so ctime changes after
+DELEGRETURN.
+
+- Raise the cached ctime to the reply's before nfs_vmtruncate() stamps,
+  so the delegated stamp lands after the server's.
+- Stamp before nfs_vmtruncate() drops i_lock for truncate_pagecache(),
+  not after. A delegation return starting in that window made the stamp
+  a no-op, and DELEGRETURN sent the pre-truncate mtime, which the server
+  could apply over its own truncate stamp.
+
+Fixes: e12912d94137 ("NFSv4: Add support for delegated atime and mtime attributes")
+Signed-off-by: Jeff Layton <jlayton@kernel.org>
+Signed-off-by: Anna Schumaker <anna.schumaker@hammerspace.com>
+[ sashal: Inlined the comparison from nfs_delegated_ctime_raise() at its only call site in nfs_setattr_update_inode(). ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ fs/nfs/inode.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/fs/nfs/inode.c b/fs/nfs/inode.c
+index a9c71ee97d50c..cf599a2dd7a3b 100644
+--- a/fs/nfs/inode.c
++++ b/fs/nfs/inode.c
+@@ -815,10 +815,14 @@ static int nfs_vmtruncate(struct inode * inode, loff_t offset)
+ 		nfs_ooo_clear(NFS_I(inode));
+ 	}
+ 	NFS_I(inode)->cache_validity &= ~NFS_INO_INVALID_SIZE;
++	/*
++	 * Stamp in the same i_lock section that checked the delegation and
++	 * raised ctime, before a delegation return can start.
++	 */
++	nfs_update_delegated_mtime_locked(inode);
+ 
+ 	spin_unlock(&inode->i_lock);
+ 	truncate_pagecache(inode, offset);
+-	nfs_update_delegated_mtime_locked(inode);
+ 	spin_lock(&inode->i_lock);
+ out:
+ 	return err;
+@@ -842,8 +846,16 @@ void nfs_setattr_update_inode(struct inode *inode, struct iattr *attr,
+ 	spin_lock(&inode->i_lock);
+ 	NFS_I(inode)->attr_gencount = fattr->gencount;
+ 	if ((attr->ia_valid & ATTR_SIZE) != 0) {
+-		if (!nfs_have_delegated_mtime(inode))
++		if (!nfs_have_delegated_mtime(inode)) {
+ 			nfs_set_cache_invalid(inode, NFS_INO_INVALID_MTIME);
++		} else {
++			struct timespec64 ctime = inode_get_ctime(inode);
++
++			/* Raise ctime so the delegated stamp follows the server's. */
++			if ((fattr->valid & NFS_ATTR_FATTR_CTIME) &&
++			    timespec64_compare(&fattr->ctime, &ctime) > 0)
++				inode_set_ctime_to_ts(inode, fattr->ctime);
++		}
+ 		nfs_set_cache_invalid(inode, NFS_INO_INVALID_BLOCKS);
+ 		nfs_inc_stats(inode, NFSIOS_SETATTRTRUNC);
+ 		nfs_vmtruncate(inode, attr->ia_size);
+-- 
+2.53.0
+

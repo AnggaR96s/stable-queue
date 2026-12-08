@@ -1,0 +1,106 @@
+From bc43d08674b244b9021a7872daed2cdbdc249005 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Fri, 6 Nov 2026 23:00:19 +0800
+Subject: nvmet: zero the entire Get Log Page transfer buffer
+
+From: Shao Mingyin <shao.mingyin@zte.com.cn>
+
+[ Upstream commit ad606ae5635b68e324005aaa06421be752619dab ]
+
+Several fixed-size Get Log Page handlers copy only the log structure
+and leave the rest of the host buffer untouched.  The transport buffers
+are not zeroed, so a host requesting more bytes than the structure
+receives stale kernel memory.
+
+Zero the entire transfer length before filling the buffer in the
+Supported Log Pages, Commands Supported and Effects, Supported
+Features, Endurance Group, Rotational Media Information and Reservation
+handlers.  For the Error log, also clamp the ring walk to the requested
+length and propagate copy failures instead of completing with success.
+
+The Rotational Media Information handler now accepts a buffer larger
+than its fixed structure.
+
+Fixes: 11ad507784ed ("nvmet: add error log page cmd handler")
+Fixes: 83acb24e6de7 ("nvmet: implement supported log pages")
+Fixes: 0866bf0c3778 ("nvmet: add commands supported and effects log page")
+Fixes: e973c91727d4 ("nvmet: implement supported features log")
+Fixes: 266b652c65b4 ("nvmet: implement endurance groups")
+Fixes: 5fd075cdaf36 ("nvmet: implement rotational media information log")
+Fixes: 5a47c2080a73 ("nvmet: support reservation feature")
+Cc: stable@vger.kernel.org
+Signed-off-by: Shao Mingyin <shao.mingyin@zte.com.cn>
+Signed-off-by: Keith Busch <kbusch@kernel.org>
+[ sashal: Omitted hunks for five missing NVMe log-page handlers. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/nvme/target/admin-cmd.c | 33 +++++++++++++++++++++++++++------
+ 1 file changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/nvme/target/admin-cmd.c b/drivers/nvme/target/admin-cmd.c
+index 18987d9cf94a6..9e5050fa7a574 100644
+--- a/drivers/nvme/target/admin-cmd.c
++++ b/drivers/nvme/target/admin-cmd.c
+@@ -49,16 +49,35 @@ static void nvmet_execute_get_log_page_error(struct nvmet_req *req)
+ {
+ 	struct nvmet_ctrl *ctrl = req->sq->ctrl;
+ 	unsigned long flags;
+-	off_t offset = 0;
++	u32 offset = 0;
++	u32 len;
+ 	u64 slot;
+ 	u64 i;
++	u16 status = 0;
++
++	status = nvmet_zero_sgl(req, 0, req->transfer_len);
++	if (status) {
++		nvmet_req_complete(req, status);
++		return;
++	}
++
++	len = min_t(u32, req->transfer_len,
++		    NVMET_ERROR_LOG_SLOTS * sizeof(struct nvme_error_slot));
+ 
+ 	spin_lock_irqsave(&ctrl->error_lock, flags);
++
++	/*
++	 * The NVMe base specification requires the most recent error to be
++	 * the first log entry, so walk the ring backwards from the slot of
++	 * the last error and stop at the end of the requested buffer.
++	 */
+ 	slot = ctrl->err_counter % NVMET_ERROR_LOG_SLOTS;
+ 
+-	for (i = 0; i < NVMET_ERROR_LOG_SLOTS; i++) {
+-		if (nvmet_copy_to_sgl(req, offset, &ctrl->slots[slot],
+-				sizeof(struct nvme_error_slot)))
++	for (i = 0; i < NVMET_ERROR_LOG_SLOTS &&
++	     offset + sizeof(struct nvme_error_slot) <= len; i++) {
++		status = nvmet_copy_to_sgl(req, offset, &ctrl->slots[slot],
++					   sizeof(struct nvme_error_slot));
++		if (status)
+ 			break;
+ 
+ 		if (slot == 0)
+@@ -68,7 +87,7 @@ static void nvmet_execute_get_log_page_error(struct nvmet_req *req)
+ 		offset += sizeof(struct nvme_error_slot);
+ 	}
+ 	spin_unlock_irqrestore(&ctrl->error_lock, flags);
+-	nvmet_req_complete(req, 0);
++	nvmet_req_complete(req, status);
+ }
+ 
+ static u16 nvmet_get_smart_log_nsid(struct nvmet_req *req,
+@@ -219,7 +238,9 @@ static void nvmet_execute_get_log_cmd_effects_ns(struct nvmet_req *req)
+ 		goto free;
+ 	}
+ 
+-	status = nvmet_copy_to_sgl(req, 0, log, sizeof(*log));
++	status = nvmet_zero_sgl(req, 0, req->transfer_len);
++	if (!status)
++		status = nvmet_copy_to_sgl(req, 0, log, sizeof(*log));
+ free:
+ 	kfree(log);
+ out:
+-- 
+2.53.0
+

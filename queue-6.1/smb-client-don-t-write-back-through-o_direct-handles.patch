@@ -1,0 +1,118 @@
+From 6d34811362d19a7498c7ebce4e51f3bea480beb7 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Sun, 1 Nov 2026 13:02:11 -0300
+Subject: smb: client: don't write back through O_DIRECT handles
+
+From: Paulo Alcantara <pc@manguebit.org>
+
+[ Upstream commit 0e85145af984f7cae2aadaa694cb8612009027ac ]
+
+Writeback uses the first writable handle of the inode, which may have
+been opened with O_DIRECT.  Such handles are opened with
+FILE_NO_INTERMEDIATE_BUFFERING, for which Windows rejects any unaligned
+I/O with STATUS_INVALID_PARAMETER.  Writeback of partly dirty pages and
+of the unaligned tail of a file through one of them fails, so netfs ends
+it with the folios clean and the data never reaches the server.
+
+xfstests generic/051, where fsstress mixes both kinds of opens, loses
+about 1% of its writes this way:
+
+  smb3_write_err: ... offset=0xde90d7 len=0xbd0b rc=-22
+
+All the rejected writes in a network capture were unaligned writes on a
+no-buffering handle; none of the aligned ones, and none of the unaligned
+ones on regular handles, were.
+
+Prefer a handle that was not opened with O_DIRECT, and use one that was
+only if there is no other.
+
+Fixes: 1013e760d10e ("SMB3: Don't ignore O_SYNC/O_DSYNC and O_DIRECT flags")
+Reviewed-by: David Howells <dhowells@redhat.com>
+Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+Cc: stable@vger.kernel.org
+[ sashal: Adapted handle selection in cifs_begin_writeback() to the separate bulk, single-page, and retry writeback paths. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ fs/smb/client/cifsglob.h |  1 +
+ fs/smb/client/file.c     | 23 ++++++++++++++++++-----
+ 2 files changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/fs/smb/client/cifsglob.h b/fs/smb/client/cifsglob.h
+index 6658d6c532f80..27de45375c8be 100644
+--- a/fs/smb/client/cifsglob.h
++++ b/fs/smb/client/cifsglob.h
+@@ -1755,6 +1755,7 @@ static inline bool is_retryable_error(int error)
+ #define FIND_WR_ANY         0
+ #define FIND_WR_FSUID_ONLY  1
+ #define FIND_WR_WITH_DELETE 2
++#define FIND_WR_NO_DIRECT   4
+ 
+ #define   MID_FREE 0
+ #define   MID_REQUEST_ALLOCATED 1
+diff --git a/fs/smb/client/file.c b/fs/smb/client/file.c
+index 9b19917b57f25..3f0a589aed185 100644
+--- a/fs/smb/client/file.c
++++ b/fs/smb/client/file.c
+@@ -2276,6 +2276,9 @@ cifs_get_writable_file(struct cifsInodeInfo *cifs_inode, int flags,
+ 			continue;
+ 		if (with_delete && !(open_file->fid.access & DELETE))
+ 			continue;
++		if ((flags & FIND_WR_NO_DIRECT) &&
++		    (open_file->f_flags & O_DIRECT))
++			continue;
+ 		if (OPEN_FMODE(open_file->f_flags) & FMODE_WRITE) {
+ 			if (!open_file->invalidHandle) {
+ 				/* found a good writable file */
+@@ -2480,8 +2483,11 @@ cifs_writev_requeue(struct cifs_writedata *wdata)
+ 		wdata2->tailsz = tailsz;
+ 		wdata2->bytes = cur_len;
+ 
+-		rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_ANY,
++		rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_NO_DIRECT,
+ 					    &wdata2->cfile);
++		if (rc)
++			rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_ANY,
++						    &wdata2->cfile);
+ 		if (!wdata2->cfile) {
+ 			cifs_dbg(VFS, "No writable handle to retry writepages rc=%d\n",
+ 				 rc);
+@@ -2626,8 +2632,11 @@ static int cifs_partialpagewrite(struct page *page, unsigned from, unsigned to)
+ 	if (mapping->host->i_size - offset < (loff_t)to)
+ 		to = (unsigned)(mapping->host->i_size - offset);
+ 
+-	rc = cifs_get_writable_file(CIFS_I(mapping->host), FIND_WR_ANY,
++	rc = cifs_get_writable_file(CIFS_I(mapping->host), FIND_WR_NO_DIRECT,
+ 				    &open_file);
++	if (rc)
++		rc = cifs_get_writable_file(CIFS_I(mapping->host), FIND_WR_ANY,
++					    &open_file);
+ 	if (!rc) {
+ 		bytes_written = cifs_write(open_file, open_file->pid,
+ 					   write_data, to - from, &offset);
+@@ -2820,7 +2829,11 @@ static int cifs_writepages(struct address_space *mapping,
+ 		if (cfile)
+ 			cifsFileInfo_put(cfile);
+ 
+-		rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_ANY, &cfile);
++		rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_NO_DIRECT,
++					    &cfile);
++		if (rc)
++			rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_ANY,
++						    &cfile);
+ 
+ 		/* in case of an error store it to return later */
+ 		if (rc)
+@@ -2866,8 +2879,8 @@ static int cifs_writepages(struct address_space *mapping,
+ 		cfile = NULL;
+ 
+ 		if (!wdata->cfile) {
+-			cifs_dbg(VFS, "No writable handle in writepages rc=%d\n",
+-				 get_file_rc);
++			cifs_dbg(VFS, "%s: couldn't find writable handle: %d\n",
++				 __func__, get_file_rc);
+ 			if (is_retryable_error(get_file_rc))
+ 				rc = get_file_rc;
+ 			else
+-- 
+2.53.0
+

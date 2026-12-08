@@ -1,0 +1,123 @@
+From 7b48ea5ec12cb939dd1f66e072a3209981467443 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Thu, 5 Nov 2026 23:16:35 +0200
+Subject: net/mlx5e: Block E-Switch mode changes during IPsec state creation
+
+From: Cosmin Ratiu <cratiu@nvidia.com>
+
+[ Upstream commit 0d09de8e4f11391e8468219dbbc7af027e39e9b8 ]
+
+mlx5e_xfrm_add_state() reads priv->ipsec before blocking eswitch mode
+changes. A concurrent profile change can free the saved IPsec context
+and cause use-after-free.
+
+The temporary mode reservation was added in commit 22239eb258bc
+("net/mlx5e: Prevent tunnel reformat when tunnel mode not allowed")
+after saving priv->ipsec but the race was actually enabled by the
+"Fixes" commit.
+Extend the reservation to cover obtaining the context as well.
+
+Use mlx5_eswitch_block_mode(mdev, false) for the temporary reservation,
+as policy creation does, to check operation ownership under mode_lock
+without rejecting existing eswitch users. This allows reusing existing
+IPsec tables while TC rules exist on VF representors.
+
+Check the context only after taking the mode reservation, so a
+concurrent mode change consistently returns -EBUSY and a missing context
+returns -EOPNOTSUPP, preserving software fallback for crypto offload.
+Keep the atomic acquire-placeholder path exempt, since it creates no
+hardware state and cannot take sleeping locks.
+
+This was found by Sashiko, during review of the last patch in the
+series. No reproduction attempted, as it seems quite a tricky race to
+successfully trigger.
+
+Fixes: 7a9fb35e8c3a ("net/mlx5e: Do not reload ethernet ports when changing eswitch mode")
+Signed-off-by: Cosmin Ratiu <cratiu@nvidia.com>
+Reviewed-by: Dragos Tatulea <dtatulea@nvidia.com>
+Reviewed-by: Jianbo Liu <jianbol@nvidia.com>
+Signed-off-by: Tariq Toukan <tariqt@nvidia.com>
+Link: https://patch.msgid.link/20261105211637.1083978-8-tariqt@nvidia.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+[ sashal: Added the E-Switch mode reservation before reading priv->ipsec because the older tunnel-offload code had no reservation to move. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ .../mellanox/mlx5/core/en_accel/ipsec.c       | 33 ++++++++++++++-----
+ 1 file changed, 25 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.c b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.c
+index 565df58f3c892..3786c12b05510 100644
+--- a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.c
++++ b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.c
+@@ -684,6 +684,7 @@ static int mlx5e_ipsec_create_dwork(struct mlx5e_ipsec_sa_entry *sa_entry)
+ static int mlx5e_xfrm_add_state(struct xfrm_state *x,
+ 				struct netlink_ext_ack *extack)
+ {
++	bool is_acq = x->xso.flags & XFRM_DEV_OFFLOAD_FLAG_ACQ;
+ 	struct mlx5e_ipsec_sa_entry *sa_entry = NULL;
+ 	struct net_device *netdev = x->xso.real_dev;
+ 	struct mlx5_core_dev *mdev;
+@@ -700,20 +701,33 @@ static int mlx5e_xfrm_add_state(struct xfrm_state *x,
+ 		NL_SET_ERR_MSG_MOD(extack, "Eswitch busy, can't add state");
+ 		return -EBUSY;
+ 	}
+-	if (!priv->ipsec)
+-		return -EOPNOTSUPP;
++
++	if (!is_acq) {
++		err = mlx5_eswitch_block_mode(mdev, false);
++		if (err)
++			return err;
++	}
+ 
+ 	ipsec = priv->ipsec;
+-	gfp = (x->xso.flags & XFRM_DEV_OFFLOAD_FLAG_ACQ) ? GFP_ATOMIC : GFP_KERNEL;
++	if (!ipsec) {
++		err = -EOPNOTSUPP;
++		goto unblock_mode;
++	}
++
++	gfp = is_acq ? GFP_ATOMIC : GFP_KERNEL;
+ 	sa_entry = kzalloc(sizeof(*sa_entry), gfp);
+-	if (!sa_entry)
+-		return -ENOMEM;
++	if (!sa_entry) {
++		err = -ENOMEM;
++		goto unblock_mode;
++	}
+ 
+ 	sa_entry->x = x;
+ 	sa_entry->ipsec = ipsec;
+ 	/* Check if this SA is originated from acquire flow temporary SA */
+-	if (x->xso.flags & XFRM_DEV_OFFLOAD_FLAG_ACQ)
+-		goto out;
++	if (is_acq) {
++		x->xso.offload_handle = (unsigned long)sa_entry;
++		return 0;
++	}
+ 
+ 	err = mlx5e_xfrm_validate_state(mdev, x, extack);
+ 	if (err)
+@@ -784,8 +798,8 @@ static int mlx5e_xfrm_add_state(struct xfrm_state *x,
+ 		xa_unlock_bh(&ipsec->sadb);
+ 	}
+ 
+-out:
+ 	x->xso.offload_handle = (unsigned long)sa_entry;
++	mlx5_eswitch_unblock_mode(mdev);
+ 	return 0;
+ 
+ err_add_rule:
+@@ -803,6 +817,9 @@ static int mlx5e_xfrm_add_state(struct xfrm_state *x,
+ err_xfrm:
+ 	kfree(sa_entry);
+ 	NL_SET_ERR_MSG_WEAK_MOD(extack, "Device failed to offload this state");
++unblock_mode:
++	if (!is_acq)
++		mlx5_eswitch_unblock_mode(mdev);
+ 	return err;
+ }
+ 
+-- 
+2.53.0
+

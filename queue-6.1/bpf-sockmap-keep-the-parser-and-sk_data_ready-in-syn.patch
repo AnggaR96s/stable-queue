@@ -1,0 +1,94 @@
+From d5037aa234a7525b89ccdd09daf92b704a8ed187 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Wed, 25 Nov 2026 03:29:35 +0000
+Subject: bpf, sockmap: Keep the parser and sk_data_ready in sync
+
+From: Alexei Starovoitov <ast@kernel.org>
+
+[ Upstream commit b3a433f20f0a247cb2c4664b6e1400253287da63 ]
+
+sk_psock_strp_data_ready() takes the psock that the socket has at the
+call. An update from a program does not wait for the owner of the
+socket, so that is not always the psock that has set the callback, and
+it may have no parser. strp_data_ready() dereferences a NULL strp->sk
+then. Look at SK_PSOCK_RX_STRP_ENABLED, it is set under
+sk_callback_lock. The event is dropped, as it is when the socket has no
+psock.
+
+A socket can be in a map with a verdict program and not have it, the
+program was attached after the update. Another map can start the parser
+then. The delete from the first map restores sk_data_ready and nobody
+stops the parser:
+
+  WARNING: net/strparser/strparser.c:451 at strp_done+0xef/0x130
+
+Stop the parser when its callback goes away. The psock can outlive the
+stop, and a later update must not run strp_init() on works that are
+still pending. Start the stopped parser again instead.
+
+Fixes: 0126240f448d ("bpf: sockmap: Allow update from BPF")
+Fixes: ef5659280eb1 ("bpf, sockmap: Allow skipping sk_skb parser program")
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+Link: https://patch.msgid.link/20261125032938.670542-45-alexei.starovoitov@gmail.com
+[ sashal: Preserved TLS callback forwarding and adapted cross-map deletion to recheck saved_data_ready under sk_callback_lock and read stream_parser with READ_ONCE(). ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ net/core/skmsg.c    | 12 +++++++++---
+ net/core/sock_map.c |  4 +++-
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/net/core/skmsg.c b/net/core/skmsg.c
+index 0f109fb720118..dd1c254f19012 100644
+--- a/net/core/skmsg.c
++++ b/net/core/skmsg.c
+@@ -1172,7 +1172,9 @@ static void sk_psock_strp_data_ready(struct sock *sk)
+ 			psock->saved_data_ready(sk);
+ 		} else {
+ 			read_lock_bh(&sk->sk_callback_lock);
+-			strp_data_ready(&psock->strp);
++			/* This psock may be not the one that has set the callback */
++			if (likely(sk_psock_test_state(psock, SK_PSOCK_RX_STRP_ENABLED)))
++				strp_data_ready(&psock->strp);
+ 			read_unlock_bh(&sk->sk_callback_lock);
+ 		}
+ 	}
+@@ -1181,7 +1183,7 @@ static void sk_psock_strp_data_ready(struct sock *sk)
+ 
+ int sk_psock_init_strp(struct sock *sk, struct sk_psock *psock)
+ {
+-	int ret;
++	int ret = 0;
+ 
+ 	static const struct strp_callbacks cb = {
+ 		.rcv_msg	= sk_psock_strp_read,
+@@ -1189,7 +1191,11 @@ int sk_psock_init_strp(struct sock *sk, struct sk_psock *psock)
+ 		.parse_msg	= sk_psock_strp_parse,
+ 	};
+ 
+-	ret = strp_init(&psock->strp, sk, &cb);
++	/* A stopped parser keeps its works and its skb until strp_done() */
++	if (sk_psock_test_state(psock, SK_PSOCK_RX_STRP_ENABLED))
++		psock->strp.stopped = 0;
++	else
++		ret = strp_init(&psock->strp, sk, &cb);
+ 	if (!ret)
+ 		sk_psock_set_state(psock, SK_PSOCK_RX_STRP_ENABLED);
+ 
+diff --git a/net/core/sock_map.c b/net/core/sock_map.c
+index 582eb60af7680..ae4fff3d8bd27 100644
+--- a/net/core/sock_map.c
++++ b/net/core/sock_map.c
+@@ -165,7 +165,9 @@ static void sock_map_del_link(struct sock *sk,
+ 	spin_unlock_bh(&psock->link_lock);
+ 	if (strp_stop || verdict_stop) {
+ 		write_lock_bh(&sk->sk_callback_lock);
+-		if (strp_stop)
++		/* The parser can be from another map, it loses sk_data_ready too */
++		if (strp_stop || (psock->saved_data_ready &&
++				  READ_ONCE(psock->progs.stream_parser)))
+ 			sk_psock_stop_strp(sk, psock);
+ 		if (verdict_stop)
+ 			sk_psock_stop_verdict(sk, psock);
+-- 
+2.53.0
+

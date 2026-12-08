@@ -1,0 +1,106 @@
+From 3a634c1db959aaf209e0cb0d17b27c9cf2ebc5d6 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Mon, 9 Nov 2026 15:44:47 -0500
+Subject: NFS: don't let delegated c/mtime stamps go backward
+
+From: Jeff Layton <jlayton@kernel.org>
+
+[ Upstream commit 427d4cd8048c8e18e7d0c7d0637e7fbec9fba078 ]
+
+With a timestamp delegation the client stamps c/mtime from its own
+coarse clock. That can land before the server's fine-grained ctime the
+client cached from the OPEN or SETATTR reply, e.g. on a WRITE right
+after an exclusive create. The server then either rejects the times
+(they don't pass dl_ctime) or can't apply the ctime, since
+inode_set_ctime_deleg() never moves ctime backward. Either way the
+c/mtime the client reported while holding the delegation changes
+after DELEGRETURN; git t1092 over NFSv4.2 sees a stat-dirty file.
+
+When a delegated stamp isn't after the cached ctime, use the cached
+ctime + 1ns instead. Compute the stamp before storing it, so lockless
+readers (getattr, CB_GETATTR) never see the trailing coarse time.
+
+Fixes: e12912d94137 ("NFSv4: Add support for delegated atime and mtime attributes")
+Signed-off-by: Jeff Layton <jlayton@kernel.org>
+Signed-off-by: Anna Schumaker <anna.schumaker@hammerspace.com>
+[ sashal: Inlined the comparison from nfs_delegated_stamp() in both existing functions, including the combined atime/mtime handler nfs_update_timestamps(). ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ fs/nfs/inode.c | 38 +++++++++++++++++++++++---------------
+ 1 file changed, 23 insertions(+), 15 deletions(-)
+
+diff --git a/fs/nfs/inode.c b/fs/nfs/inode.c
+index 016c19906bf1e..a9c71ee97d50c 100644
+--- a/fs/nfs/inode.c
++++ b/fs/nfs/inode.c
+@@ -635,25 +635,27 @@ nfs_fattr_fixup_delegated(struct inode *inode, struct nfs_fattr *fattr)
+ 	}
+ }
+ 
++/*
++ * With delegated timestamps, the client's coarse clock can trail the
++ * server's fine-grained ctime cached from an OPEN or SETATTR reply. The
++ * server won't move ctime backward when the times are returned, so a
++ * new stamp must land after the cached ctime.
++ */
+ static void nfs_set_timestamps_to_ts(struct inode *inode, struct iattr *attr)
+ {
+ 	unsigned int cache_flags = 0;
+ 
+ 	if (attr->ia_valid & ATTR_MTIME_SET) {
+ 		struct timespec64 ctime = inode_get_ctime(inode);
+-		struct timespec64 mtime = inode_get_mtime(inode);
+-		struct timespec64 now;
+-		int updated = 0;
+-
+-		now = inode_set_ctime_current(inode);
+-		if (!timespec64_equal(&now, &ctime))
+-			updated |= S_CTIME;
++		struct timespec64 now = current_time(inode);
+ 
++		if (timespec64_compare(&now, &ctime) <= 0) {
++			now = ctime;
++			timespec64_add_ns(&now, 1);
++		}
++		inode_set_ctime_to_ts(inode, now);
+ 		inode_set_mtime_to_ts(inode, attr->ia_mtime);
+-		if (!timespec64_equal(&now, &mtime))
+-			updated |= S_MTIME;
+-
+-		inode_maybe_inc_iversion(inode, updated);
++		inode_maybe_inc_iversion(inode, true);
+ 		cache_flags |= NFS_INO_INVALID_CTIME | NFS_INO_INVALID_MTIME;
+ 	}
+ 	if (attr->ia_valid & ATTR_ATIME) {
+@@ -665,18 +667,24 @@ static void nfs_set_timestamps_to_ts(struct inode *inode, struct iattr *attr)
+ 
+ static void nfs_update_timestamps(struct inode *inode, unsigned int ia_valid)
+ {
+-	enum file_time_flags time_flags = 0;
+ 	unsigned int cache_flags = 0;
+ 
+ 	if (ia_valid & ATTR_MTIME) {
+-		time_flags |= S_MTIME | S_CTIME;
++		struct timespec64 ctime = inode_get_ctime(inode);
++		struct timespec64 now = current_time(inode);
++
++		if (timespec64_compare(&now, &ctime) <= 0) {
++			now = ctime;
++			timespec64_add_ns(&now, 1);
++		}
++		inode_set_ctime_to_ts(inode, now);
++		inode_set_mtime_to_ts(inode, now);
+ 		cache_flags |= NFS_INO_INVALID_CTIME | NFS_INO_INVALID_MTIME;
+ 	}
+ 	if (ia_valid & ATTR_ATIME) {
+-		time_flags |= S_ATIME;
++		inode_update_timestamps(inode, S_ATIME);
+ 		cache_flags |= NFS_INO_INVALID_ATIME;
+ 	}
+-	inode_update_timestamps(inode, time_flags);
+ 	NFS_I(inode)->cache_validity &= ~cache_flags;
+ }
+ 
+-- 
+2.53.0
+

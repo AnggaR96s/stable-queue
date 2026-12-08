@@ -1,0 +1,143 @@
+From 28e6acf6c8f144b35f5d3698adb3bb89a4e0f9c8 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Thu, 29 Oct 2026 15:08:38 +0800
+Subject: scsi: ufs: sysfs: Propagate runtime PM resume errors
+
+From: Stanley Jhu <stanleyjhu@google.com>
+
+[ Upstream commit 93891d1c486efcef2267c32e6e73ca2fd243704e ]
+
+All 14 ufshcd_rpm_get_sync() callers in ufs-sysfs.c resume the UFS device
+W-LUN and ignore the return value. For example, for a UFS descriptor read:
+
+ 1. The W-LUN is runtime suspended.
+ 2. User space reads a UFS descriptor attribute in sysfs.
+ 3. ufs_sysfs_read_desc_param() calls ufshcd_rpm_get_sync().
+ 4. The W-LUN runtime resume fails and the W-LUN stays suspended.
+ 5. ufshcd_rpm_get_sync() returns a negative errno, which is ignored.
+ 6. ufs_sysfs_read_desc_param() sends a query UPIU while the W-LUN is
+    still suspended.
+
+The other sysfs callers follow the same sequence. They send other query
+UPIUs, or read a host register in ufshcd_read_hci_reg().
+
+Switch all 14 sysfs callers to ufshcd_rpm_resume_and_get() and return the
+error after releasing any held buffer and hba->host_sem.
+
+Fixes: aef80fd1da32 ("scsi: ufs: sysfs: Resume the proper SCSI device")
+Fixes: b9d104465a6c ("scsi: ufs: Prepare to add HCI capabilities sysfs")
+Fixes: 600edc6620a4 ("scsi: ufs: sysfs: Make max_number_of_rtt read-write")
+Fixes: 6c4148ce7cc1 ("scsi: ufs: wb: Add explicit flush sysfs attribute")
+Fixes: 500d4b742e0c ("scsi: ufs: core: Add WB buffer resize support")
+Fixes: ae7795a8c258 ("scsi: ufs: core: Add HID support")
+Fixes: 1fd2e77b8897 ("scsi: ufs: core: Add device level exception support")
+Cc: stable@vger.kernel.org # needs "scsi: ufs: core: Introduce ufshcd_rpm_resume_and_get() helper"
+Signed-off-by: Stanley Jhu <stanleyjhu@google.com>
+Reviewed-by: Bart Van Assche <bvanassche@acm.org>
+Reviewed-by: Peter Wang <peter.wang@mediatek.com>
+Link: https://patch.msgid.link/20261029040003.2100003-4-stanleyjhu@google.com
+Signed-off-by: Martin K. Petersen (Oracle) <mkp@kernel.org>
+[ sashal: Adapted the host-register resume check to the direct timer read in auto_hibern8_show(), reusing its existing unlock path. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/ufs/core/ufs-sysfs.c | 35 +++++++++++++++++++++++++++--------
+ 1 file changed, 27 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/ufs/core/ufs-sysfs.c b/drivers/ufs/core/ufs-sysfs.c
+index ff30e2d22d906..5df3f77067923 100644
+--- a/drivers/ufs/core/ufs-sysfs.c
++++ b/drivers/ufs/core/ufs-sysfs.c
+@@ -167,7 +167,9 @@ static ssize_t auto_hibern8_show(struct device *dev,
+ 		goto out;
+ 	}
+ 
+-	pm_runtime_get_sync(hba->dev);
++	ret = pm_runtime_resume_and_get(hba->dev);
++	if (ret)
++		goto out;
+ 	ufshcd_hold(hba, false);
+ 	ahit = ufshcd_readl(hba, REG_AUTO_HIBERNATE_IDLE_TIMER);
+ 	ufshcd_release(hba);
+@@ -247,7 +249,9 @@ static ssize_t wb_on_store(struct device *dev, struct device_attribute *attr,
+ 		goto out;
+ 	}
+ 
+-	ufshcd_rpm_get_sync(hba);
++	res = ufshcd_rpm_resume_and_get(hba);
++	if (res)
++		goto out;
+ 	res = ufshcd_wb_toggle(hba, wb_enable);
+ 	ufshcd_rpm_put_sync(hba);
+ out:
+@@ -289,7 +293,9 @@ static ssize_t enable_wb_buf_flush_store(struct device *dev,
+ 		goto out;
+ 	}
+ 
+-	ufshcd_rpm_get_sync(hba);
++	res = ufshcd_rpm_resume_and_get(hba);
++	if (res)
++		goto out;
+ 	res = ufshcd_wb_toggle_buf_flush(hba, enable_wb_buf_flush);
+ 	ufshcd_rpm_put_sync(hba);
+ 
+@@ -620,7 +626,9 @@ static ssize_t ufs_sysfs_read_desc_param(struct ufs_hba *hba,
+ 		goto out;
+ 	}
+ 
+-	ufshcd_rpm_get_sync(hba);
++	ret = ufshcd_rpm_resume_and_get(hba);
++	if (ret)
++		goto out;
+ 	ret = ufshcd_read_desc_param(hba, desc_id, desc_index,
+ 				param_offset, desc_buf, param_size);
+ 	ufshcd_rpm_put_sync(hba);
+@@ -1013,7 +1021,12 @@ static ssize_t _name##_show(struct device *dev,				\
+ 		up(&hba->host_sem);					\
+ 		return -ENOMEM;						\
+ 	}								\
+-	ufshcd_rpm_get_sync(hba);					\
++	ret = ufshcd_rpm_resume_and_get(hba);				\
++	if (ret) {							\
++		kfree(desc_buf);					\
++		up(&hba->host_sem);					\
++		return ret;						\
++	}								\
+ 	ret = ufshcd_query_descriptor_retry(hba,			\
+ 		UPIU_QUERY_OPCODE_READ_DESC, QUERY_DESC_IDN_DEVICE,	\
+ 		0, 0, desc_buf, &desc_len);				\
+@@ -1079,7 +1092,9 @@ static ssize_t _name##_show(struct device *dev,				\
+ 	}								\
+ 	if (ufshcd_is_wb_flags(QUERY_FLAG_IDN##_uname))			\
+ 		index = ufshcd_wb_get_query_index(hba);			\
+-	ufshcd_rpm_get_sync(hba);					\
++	ret = ufshcd_rpm_resume_and_get(hba);				\
++	if (ret)							\
++		goto out;						\
+ 	ret = ufshcd_query_flag(hba, UPIU_QUERY_OPCODE_READ_FLAG,	\
+ 		QUERY_FLAG_IDN##_uname, index, &flag);			\
+ 	ufshcd_rpm_put_sync(hba);					\
+@@ -1150,7 +1165,9 @@ static ssize_t _name##_show(struct device *dev,				\
+ 	}								\
+ 	if (ufshcd_is_wb_attrs(QUERY_ATTR_IDN##_uname))			\
+ 		index = ufshcd_wb_get_query_index(hba);			\
+-	ufshcd_rpm_get_sync(hba);					\
++	ret = ufshcd_rpm_resume_and_get(hba);				\
++	if (ret)							\
++		goto out;						\
+ 	ret = ufshcd_query_attr(hba, UPIU_QUERY_OPCODE_READ_ATTR,	\
+ 		QUERY_ATTR_IDN##_uname, index, 0, &value);		\
+ 	ufshcd_rpm_put_sync(hba);					\
+@@ -1312,7 +1329,9 @@ static ssize_t dyn_cap_needed_attribute_show(struct device *dev,
+ 		goto out;
+ 	}
+ 
+-	ufshcd_rpm_get_sync(hba);
++	ret = ufshcd_rpm_resume_and_get(hba);
++	if (ret)
++		goto out;
+ 	ret = ufshcd_query_attr(hba, UPIU_QUERY_OPCODE_READ_ATTR,
+ 		QUERY_ATTR_IDN_DYN_CAP_NEEDED, lun, 0, &value);
+ 	ufshcd_rpm_put_sync(hba);
+-- 
+2.53.0
+

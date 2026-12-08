@@ -1,0 +1,69 @@
+From fe00bbeb32f9aa62e20afc9e1e86298bab359e50 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Fri, 30 Oct 2026 22:07:52 -0700
+Subject: net: gro: avoid parsing headers from shared fragments
+
+From: Kyle Zeng <kylebot@openai.com>
+
+[ Upstream commit 44818c9a826d766dc0e21179dc76f229334f1dda ]
+
+When an skb has an empty linear head, skb_gro_reset_offset() can expose
+the first page fragment directly to GRO header parsers. For an
+SKBFL_SHARED_FRAG skb, those bytes may still be writable through a file
+mapping. Headers validated during receive can therefore differ from the
+headers later copied into the linear head and used during completion.
+
+For example, changing an IPv6 destination-options length between the
+short and full header fetches in ipv6_gro_pull_exthdrs() can make
+ipv6_gro_complete() pass an out-of-bounds offset to udp6_gro_complete().
+A userspace reproducer triggered a KASAN slab-out-of-bounds read there
+on an unmodified kernel as UID 1000. The same completion path can write
+the UDP checksum and length through the invalid offset. The packet has
+trusted TCP GSO metadata and spliced file data, so it reaches completion
+without an skb zerocopy destructor or a second GRO packet.
+
+Disable the direct-fragment fast path for skbs with externally writable
+fragments. With an empty linear head, frag0_len remains zero, so
+skb_gro_header_slow() pulls each required header into the linear head
+before it is inspected. Subsequent pulls preserve the validated prefix.
+This covers both gro_receive_skb() and napi_gro_frags(), including other
+protocols using the same helpers. Linear headers and private fragments
+retain their existing fast paths.
+
+Codex assisted with review of the supplied report, reproducer and draft
+fix, related-path analysis, and this changelog. The patched
+net/core/gro.o builds with W=1 using the supplied x86-64 configuration,
+allyesconfig and allmodconfig. The fix was checked by code-path analysis;
+the reproducer and kernel selftests have not been run on a booted
+patched kernel.
+
+The issue was found by an LLM.
+
+Fixes: dff0b0161ad5 ("net: gro: parse ipv6 ext headers without frag0 invalidation")
+Cc: stable@kernel.org
+Signed-off-by: Kyle Zeng <kylebot@openai.com>
+Link: https://patch.msgid.link/20261031050752.31869-1-kylebot@openai.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+[ sashal: Inverted the upstream early-return check to use !skb_has_shared_frag(skb) in the existing condition that sets frag0. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ net/core/gro.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/net/core/gro.c b/net/core/gro.c
+index 4a5822591a7de..b5017d3387657 100644
+--- a/net/core/gro.c
++++ b/net/core/gro.c
+@@ -423,7 +423,9 @@ static inline void skb_gro_reset_offset(struct sk_buff *skb, u32 nhoff)
+ 	NAPI_GRO_CB(skb)->frag0 = NULL;
+ 	NAPI_GRO_CB(skb)->frag0_len = 0;
+ 
++	/* Shared fragments must be pulled into the linear head before parsing. */
+ 	if (!skb_headlen(skb) && pinfo->nr_frags &&
++	    !skb_has_shared_frag(skb) &&
+ 	    !PageHighMem(skb_frag_page(frag0)) &&
+ 	    (!NET_IP_ALIGN || !((skb_frag_off(frag0) + nhoff) & 3))) {
+ 		NAPI_GRO_CB(skb)->frag0 = skb_frag_address(frag0);
+-- 
+2.53.0
+

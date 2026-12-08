@@ -1,0 +1,90 @@
+From 207c44fb453ce9e166b8675c9f4bb62e37b87920 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Thu, 12 Nov 2026 21:09:29 +0800
+Subject: sched_ext: Reject DSQ iterator kfuncs in tracing programs
+
+From: Tao Cui <cuitao@kylinos.cn>
+
+[ Upstream commit 700a332c3fe33014bbd5ae852d71ba679fc29e0a ]
+
+bpf_iter_scx_dsq_next() and bpf_iter_scx_dsq_destroy() take the target
+user DSQ's raw spinlock, but they are in scx_kfunc_ids_any, which is
+also registered for BPF_PROG_TYPE_TRACING.
+
+For an active root scheduler without ops.sub_attach, the compatibility
+path in scx_prog_sched() lets an unassociated tracing program resolve to
+that scheduler. The tracing program can then call the iterator kfuncs
+while the target DSQ lock is already held.
+
+For example, a scheduler which mixes FIFO and priority-queue insertions
+into a user DSQ triggers scx_error() from scx_dispatch_enqueue() while
+holding that DSQ's lock. scx_claim_exit() emits sched_ext_exit before
+the lock is released:
+
+  scx_dispatch_enqueue()
+    raw_spin_lock(&dsq->lock)
+    scx_error()
+      scx_claim_exit()
+        trace_sched_ext_exit()
+          tracing BPF program
+            bpf_iter_scx_dsq_new(dsq_id)
+            bpf_for_each(scx_dsq, p, dsq_id, 0)
+              bpf_iter_scx_dsq_next(it)
+                raw_spin_lock_irqsave(&dsq->lock)
+
+The tracing program recursively acquires the same raw spinlock and locks
+up the CPU. Because the tracepoint runs before scx_finish_exit(),
+disable_irq_work is not queued and the scheduler cannot enter its normal
+disable path.
+
+Reject the two iterator kfuncs from tracing programs at verification
+time. The kfuncs remain available to SCX struct_ops and syscall
+programs. bpf_iter_scx_dsq_destroy() has no independent live
+reproduction: its cursor only links into the DSQ after at least one
+successful next(), which deadlocks in the same window first. It is
+included for symmetry.
+
+This extends the coverage of commit b07a7450f6ef ("sched_ext: Reject
+rq-lock-taking kfuncs in tracing programs") and commit 4c2e0751d5e6
+("sched_ext: Reject scx_bpf_destroy_dsq() in tracing programs").
+
+Fixes: 650ba21b131e ("sched_ext: Implement DSQ iterator")
+Signed-off-by: Tao Cui <cuitao@kylinos.cn>
+Signed-off-by: Tejun Heo <tj@kernel.org>
+[ sashal: Used scx_kfunc_ids_unlocked instead of scx_kfunc_ids_no_tracing for the two iterator registrations. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ kernel/sched/ext.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+index 53862dca26e00..16b006111b296 100644
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -6803,8 +6803,13 @@ __bpf_kfunc_end_defs();
+ 
+ BTF_KFUNCS_START(scx_kfunc_ids_unlocked)
+ BTF_ID_FLAGS(func, scx_bpf_create_dsq, KF_SLEEPABLE)
+-/* A tracing program could already hold the target user DSQ's lock. */
++/*
++ * A tracing program could already hold the target user DSQ's lock.
++ * Iterator destruction takes the lock only after next() links the cursor.
++ */
+ BTF_ID_FLAGS(func, scx_bpf_destroy_dsq)
++BTF_ID_FLAGS(func, bpf_iter_scx_dsq_next, KF_ITER_NEXT | KF_RET_NULL)
++BTF_ID_FLAGS(func, bpf_iter_scx_dsq_destroy, KF_ITER_DESTROY)
+ BTF_ID_FLAGS(func, scx_bpf_dispatch_from_dsq_set_slice, KF_RCU)
+ BTF_ID_FLAGS(func, scx_bpf_dispatch_from_dsq_set_vtime, KF_RCU)
+ BTF_ID_FLAGS(func, scx_bpf_dispatch_from_dsq, KF_RCU)
+@@ -7509,8 +7514,6 @@ BTF_KFUNCS_START(scx_kfunc_ids_any)
+ BTF_ID_FLAGS(func, scx_bpf_kick_cpu)
+ BTF_ID_FLAGS(func, scx_bpf_dsq_nr_queued)
+ BTF_ID_FLAGS(func, bpf_iter_scx_dsq_new, KF_ITER_NEW | KF_RCU_PROTECTED)
+-BTF_ID_FLAGS(func, bpf_iter_scx_dsq_next, KF_ITER_NEXT | KF_RET_NULL)
+-BTF_ID_FLAGS(func, bpf_iter_scx_dsq_destroy, KF_ITER_DESTROY)
+ BTF_ID_FLAGS(func, scx_bpf_exit_bstr, KF_TRUSTED_ARGS)
+ BTF_ID_FLAGS(func, scx_bpf_error_bstr, KF_TRUSTED_ARGS)
+ BTF_ID_FLAGS(func, scx_bpf_dump_bstr, KF_TRUSTED_ARGS)
+-- 
+2.53.0
+
