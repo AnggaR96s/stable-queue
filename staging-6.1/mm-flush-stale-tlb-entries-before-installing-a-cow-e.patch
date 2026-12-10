@@ -1,0 +1,102 @@
+From 55fce420d606467ecf09c3e183fbac2752e3ca98 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Tue, 8 Dec 2026 12:12:30 -0500
+Subject: mm: flush stale TLB entries before installing a CoW'ed folio
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+From: David Hildenbrand (Arm) <david@kernel.org>
+
+[ Upstream commit a643a82e27eeb681cff6f8c1270eb565579d6157 ]
+
+Zapping PTEs in zap_pte_range() defers the TLB flush until after dropping
+the PTL for clean page-cache folios.
+
+A concurrent write fault in a MAP_PRIVATE mapping can then CoW the
+page-cache folio and install a new anon folio without a prior TLB
+flush:
+
+	CPU0				CPU1
+	LOAD(ADDR)
+	 -> #PF
+	    installs R/O PTE -> A
+					fuse_open()
+					 -> invalidate_inode_pages2()
+					    -> zap_pte_range()
+					       clears R/O PTE
+					       // delayed flush
+	// Other CPUs (incl CPU0) still cache ADDR -> A
+	STORE(ADDR)
+	 -> #PF
+	    do_cow_fault()
+	    copies A to B, installs R/W PTE -> B
+	    // no TLB flush: PTE was none
+
+CPUs with stale TLB entries will still read from the old folio while writes
+go to the new folio, until the TLB is flushed.
+
+We really must process pending TLB flushes if we are not faulting the
+same folio back in.
+
+Fix it by flushing the TLB before installing an anon (CoW'ed) folio in
+set_pte_range() if a TLB flush is pending. Zapping itself stays as fast
+as before.
+
+Other faults are not affected: unmap_mapping_*() users only remove
+folios from the page-cache after their own TLB flush, so until then, a
+refault maps the same folio again. The exception is a concurrent
+invalidation that removes the already-unmapped folio from the
+page-cache before the zapper flushed the TLB; that is an unlikely corner
+case that we'll not handle for now.
+
+Note that we don't care about MADV_DONTNEED followed by a new read
+fault, as MADV_DONTNEED only guarantees its semantics once the operation
+completed. CoW faults will flush the TLB either way.
+
+For example, imagine that MADV_DONTNEED zaps a page-cache folio and
+doesn't flush the TLB (but still holds a reference). If the page-cache
+replaces the folio, a new read fault might map the new folio without
+flushing the TLB. That's okay, as MADV_DONTNEED did not complete yet.
+Same applies to MADV_DONTNEED of CoW'ed folios when re-faulting the
+page-cache folio.
+
+Memory reclaim, which removes folios from the page-cache before performing
+its own batched TLB flush, will be handled separately.
+
+Fixes: 1da177e4c3f4 ("Linux-2.6.12-rc2")
+Reported-by: Cenk Yılmaz <cenk@deepfinresearch.com>
+Debugged-by: Cenk Yılmaz <cenk@deepfinresearch.com>
+Cc: stable@vger.kernel.org
+Tested-by: Cenk Yılmaz <cenk@deepfinresearch.com>
+Reviewed-by: Jose A. Perez de Azpillaga <azpijr@gmail.com>
+Reviewed-by: Zi Yan <ziy@nvidia.com>
+Link: https://patch.msgid.link/20261118-file_folio_flush-v1-1-e9e739ed14e0@kernel.org
+Reviewed-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+[ sashal: Moved the private-write flush check from set_pte_range() to the single-PTE helper do_set_pte(). ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ mm/memory.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/mm/memory.c b/mm/memory.c
+index e1d63349fae30..9655ab40058f7 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -4423,6 +4423,12 @@ void do_set_pte(struct vm_fault *vmf, struct page *page, unsigned long addr)
+ 		entry = pte_mkuffd_wp(pte_wrprotect(entry));
+ 	/* copy-on-write page */
+ 	if (write && !(vma->vm_flags & VM_SHARED)) {
++		/*
++		 * Concurrent zapping might have dropped the PTL but not flushed
++		 * the TLB yet. Flush before installing a new folio.
++		 */
++		if (mm_tlb_flush_pending(vma->vm_mm))
++			flush_tlb_page(vma, addr);
+ 		inc_mm_counter_fast(vma->vm_mm, MM_ANONPAGES);
+ 		page_add_new_anon_rmap(page, vma, addr);
+ 		lru_cache_add_inactive_or_unevictable(page, vma);
+-- 
+2.53.0
+

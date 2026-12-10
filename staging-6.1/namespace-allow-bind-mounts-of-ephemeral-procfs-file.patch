@@ -1,0 +1,100 @@
+From ed02c95b1b19f2bdfa344093af5b6ed80be2a658 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Tue, 8 Dec 2026 13:49:39 -0500
+Subject: namespace: allow bind mounts of ephemeral procfs files again
+
+From: Christian Brauner <brauner@kernel.org>
+
+[ Upstream commit aad0a8ec0312234fb5d52598399c5cb7a2ad1a3b ]
+
+Commit 75f4197f1e11 ("dcache: don't put a mountpoint on a dentry that's
+being removed") made d_set_mounted() refuse dentries that dont_mount()
+was called on. I overlooked that procfs calls dont_mount() on the files
+in /proc/<pid>/{fd,fdinfo,map_files} and below /proc/<pid>/net when it
+creates them and that attach_recursive_mnt() makes a mountpoint out of
+the root of every source in case it goes beneath a mount. So
+bind-mounting one of these files fails with ENOENT now. libpathrs does
+that in its tests, e.g., by bind-mounting /proc/1/fd/0 over
+/proc/self/exe.
+
+Nothing may be mounted on top of these files but they can be the source
+of a mount. So drop the check from d_set_mounted() again and refuse such
+a root only if the source or one of its copies would go beneath a mount
+that is already there. attach_recursive_mnt() checks the source and
+propagate_mnt() checks each copy right after making it. The root is a
+mountpoint by then so either we see the flag or detach_mounts() finds
+the mount, same as before.
+
+Fixes: 75f4197f1e11 ("dcache: don't put a mountpoint on a dentry that's being removed")
+Cc: stable@vger.kernel.org
+Reported-by: Aleksa Sarai <cyphar@cyphar.com>
+Link: https://patch.msgid.link/20261126-work-mount-cant_mount-v1-1-781d911a32e1@kernel.org
+Reviewed-by: Alexander Mikhalitsyn <alex@amutable.com>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+[ sashal: Moved the cant_mount() check from d_set_mounted() to propagate_one() because bind mounts reserve a mountpoint on the source root. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ fs/dcache.c |  4 +---
+ fs/pnode.c  | 17 ++++++++++++++---
+ 2 files changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/fs/dcache.c b/fs/dcache.c
+index 111ada96c33b0..ea37743bfe9d5 100644
+--- a/fs/dcache.c
++++ b/fs/dcache.c
+@@ -1514,8 +1514,6 @@ EXPORT_SYMBOL(path_has_submounts);
+  *
+  * Only one of d_invalidate() and d_set_mounted() must succeed.  For
+  * this reason take rename_lock and d_lock on dentry and ancestors.
+- * Likewise for dont_mount() which marks a dentry that is being removed
+- * under d_lock.
+  */
+ int d_set_mounted(struct dentry *dentry)
+ {
+@@ -1532,7 +1530,7 @@ int d_set_mounted(struct dentry *dentry)
+ 		spin_unlock(&p->d_lock);
+ 	}
+ 	spin_lock(&dentry->d_lock);
+-	if (!d_unlinked(dentry) && !cant_mount(dentry)) {
++	if (!d_unlinked(dentry)) {
+ 		ret = -EBUSY;
+ 		if (!d_mountpoint(dentry)) {
+ 			dentry->d_flags |= DCACHE_MOUNTED;
+diff --git a/fs/pnode.c b/fs/pnode.c
+index 468e4e65a615d..f4b6508a802cd 100644
+--- a/fs/pnode.c
++++ b/fs/pnode.c
+@@ -224,8 +224,8 @@ static inline bool peers(struct mount *m1, struct mount *m2)
+ 
+ static int propagate_one(struct mount *m)
+ {
+-	struct mount *child;
+-	int type;
++	struct mount *child, *q;
++	int type, err;
+ 	/* skip ones added by this propagate_mnt() */
+ 	if (IS_MNT_NEW(m))
+ 		return 0;
+@@ -269,7 +269,18 @@ static int propagate_one(struct mount *m)
+ 	last_dest = m;
+ 	last_source = child;
+ 	hlist_add_head(&child->mnt_hash, list);
+-	return count_mounts(m->mnt_ns, child);
++	err = count_mounts(m->mnt_ns, child);
++	if (err || !cant_mount(child->mnt.mnt_root))
++		return err;
++
++	/* What is already there would end up on this root. */
++	read_seqlock_excl(&mount_lock);
++	q = __lookup_mnt(&m->mnt, mp->m_dentry);
++	/* A moved first_source is gone from there by then. */
++	if (q && q != first_source)
++		err = -ENOENT;
++	read_sequnlock_excl(&mount_lock);
++	return err;
+ }
+ 
+ /*
+-- 
+2.53.0
+
