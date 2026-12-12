@@ -1,0 +1,82 @@
+From 8c027d5d7c83849b89770d5dc11a07b4684d58b0 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Mon, 7 Dec 2026 09:21:24 +0000
+Subject: smb: client: don't truncate the file when punching a hole
+
+From: Mark Syms <mark.syms@citrix.com>
+
+After the hole is zeroed, smb3_punch_hole() moves the server's EOF out to
+cover dirty data whose size update the local hole punch dropped, and
+decides whether to from the netfs remote_i_size. In 6.6, cifs tracks the
+server's EOF in cifsi->server_eof and never initialises or maintains
+remote_i_size; only this function writes it. So the "extension" sets the
+EOF from a meaningless value, and for a file larger than the hole's end
+it truncates the file there:
+
+	truncate -s 64M f; fallocate -p -o 1M -l 512k f	-> 1572864 bytes
+
+qemu passes guest discards through as punch holes, so a guest's first
+discard cuts its image short and every block allocated above the hole is
+lost.
+
+The extension has nothing left to protect: commit 216e46958605
+("smb/client: flush dirty data before punching a hole") writes the dirty
+data in the range back before the page cache is dropped, so any size
+change it carries reaches the server first, and dirty data beyond the
+hole is left for writeback to extend the file as usual. Remove it.
+
+Only 6.6.y needs this. The extension came with the 6.6.49 backport of
+commit 416871f4fb84 ("cifs: Fix FALLOC_FL_PUNCH_HOLE support"), which
+upstream builds on commit 966cc171c8be ("cifs: Share server EOF pos with
+netfslib"). That commit made remote_i_size the maintained server EOF, so
+mainline is correct. It was never taken into 6.6.y.
+
+Fixes: 288d398df80c ("cifs: Fix FALLOC_FL_PUNCH_HOLE support")
+Assisted-by: Claude:claude-opus-5-5 checkpatch
+Signed-off-by: Mark Syms <mark.syms@citrix.com>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ fs/smb/client/smb2ops.c | 20 --------------------
+ 1 file changed, 20 deletions(-)
+
+diff --git a/fs/smb/client/smb2ops.c b/fs/smb/client/smb2ops.c
+index 186c7035f2349..7eaaae0e21a97 100644
+--- a/fs/smb/client/smb2ops.c
++++ b/fs/smb/client/smb2ops.c
+@@ -3363,7 +3363,6 @@ static long smb3_punch_hole(struct file *file, struct cifs_tcon *tcon,
+ 	struct inode *inode = file_inode(file);
+ 	struct cifsFileInfo *cfile = file->private_data;
+ 	struct file_zero_data_information fsctl_buf;
+-	unsigned long long end = offset + len, i_size, remote_i_size;
+ 	long rc;
+ 	unsigned int xid;
+ 	__u8 set_sparse = 1;
+@@ -3406,25 +3405,6 @@ static long smb3_punch_hole(struct file *file, struct cifs_tcon *tcon,
+ 			sizeof(struct file_zero_data_information),
+ 			CIFSMaxBufSize, NULL, NULL);
+ 
+-	if (rc)
+-		goto unlock;
+-
+-	/* If there's dirty data in the buffer that would extend the EOF if it
+-	 * were written, then we need to move the EOF marker over to the lower
+-	 * of the high end of the hole and the proposed EOF.  The problem is
+-	 * that we locally hole-punch the tail of the dirty data, the proposed
+-	 * EOF update will end up in the wrong place.
+-	 */
+-	i_size = i_size_read(inode);
+-	remote_i_size = netfs_inode(inode)->remote_i_size;
+-	if (end > remote_i_size && i_size > remote_i_size) {
+-		unsigned long long extend_to = umin(end, i_size);
+-		rc = SMB2_set_eof(xid, tcon, cfile->fid.persistent_fid,
+-				  cfile->fid.volatile_fid, cfile->pid, extend_to);
+-		if (rc >= 0)
+-			netfs_inode(inode)->remote_i_size = extend_to;
+-	}
+-
+ unlock:
+ 	filemap_invalidate_unlock(inode->i_mapping);
+ out:
+-- 
+2.53.0
+

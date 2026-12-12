@@ -1,0 +1,338 @@
+From 021efac1a11ee91b0b5f6544e927dc4858fd1e8c Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Thu, 10 Dec 2026 11:29:25 -0500
+Subject: x86/entry: Make SafeRET robust also against NMIs
+
+From: Atish Patra <atishp@meta.com>
+
+[ Upstream commit 86d477c009ed7f3a24b420b7f4aa314fabe36be3 ]
+
+On NMI entry, the kernel copies three exception frames which are used in
+crazy ways in order to be able to handle nested NMIs.
+
+However, when that handler interrupts a SafeRET sequence of a #VC
+exception, it would copy the SafeRET-unfixed rSP and rIP into those
+frames.
+
+paranoid_entry() later will fix up the original frame but the IRET frame
+which is the one actually used to return from the NMI handler remains
+unfixed, leaving the two frames inconsistent.
+
+And because this is a #VC exception which gets to use
+__sev_es_ist_enter() to handle NMIs raised in the #VC exception entry
+code, that function will use the fixed up stack pointer from pt_regs.
+
+However, in doing so, it will overwrite the return address which the
+stale IRET frame still needs, leading up to the NMI returning to the
+old, now stale VC stack slot.
+
+Convert the SafeRET frame fixup code to asm and change it so that it
+can get a frame passed in and it can correct it before it gets worked on
+later.
+
+And because it is an asm macro, it doesn't need the LFENCE speculation
+stopper anymore.
+
+Fixes: 7e7f81cf6f5c ("x86/bugs: Make Safe-RET robust against interrupt injection")
+Signed-off-by: Atish Patra <atishp@meta.com>
+Co-developed-by: Thomas Gleixner <tglx@kernel.org>
+Signed-off-by: Thomas Gleixner <tglx@kernel.org>
+Signed-off-by: Borislav Petkov (AMD) <bp@alien8.de>
+Cc: <stable@kernel.org>
+[ sashal: Used a patchable jump to select the SafeRET variant because objtool rejected address relocations in the upstream alternative instruction block. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ arch/x86/entry/entry_64.S            |  8 +++-
+ arch/x86/include/asm/nospec-branch.h | 65 +++++++++++++++++++++++++---
+ arch/x86/kernel/cpu/bugs.c           | 39 -----------------
+ arch/x86/lib/retpoline.S             | 65 ++--------------------------
+ 4 files changed, 68 insertions(+), 109 deletions(-)
+
+diff --git a/arch/x86/entry/entry_64.S b/arch/x86/entry/entry_64.S
+index bd7868a568002..4a17b3a7ebc45 100644
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -18,6 +18,7 @@
+  * - SYM_FUNC_START/END:Define functions in the symbol table.
+  * - idtentry:		Define exception entry points.
+  */
++#include <asm/ptrace-abi.h>
+ #include <linux/linkage.h>
+ #include <asm/segment.h>
+ #include <asm/cache.h>
+@@ -966,7 +967,7 @@ SYM_CODE_START_LOCAL(paranoid_entry)
+ 	IBRS_ENTER save_reg=%r15
+ 	UNTRAIN_RET
+ 
+-	HANDLE_INTR_SAFERET 8(%rsp)
++	FIXUP_INTR_SAFERET %rsp
+ 
+ 	RET
+ SYM_CODE_END(paranoid_entry)
+@@ -1073,7 +1074,7 @@ SYM_CODE_START_LOCAL(error_entry)
+ 	cmpq	%rax, RIP+8(%rsp)
+ 	je	.Lbstep_iret
+ 
+-	HANDLE_INTR_SAFERET 8(%rsp)
++	FIXUP_INTR_SAFERET %rsp
+ 
+ 	cmpq	$.Lgs_change, RIP+8(%rsp)
+ 	jne	.Lerror_entry_done_lfence
+@@ -1235,6 +1236,9 @@ SYM_CODE_START(asm_exc_nmi)
+ 	jmp	swapgs_restore_regs_and_return_to_usermode
+ 
+ .Lnmi_from_kernel:
++	/* Repair the source frame before inspecting or copying it. */
++	FIXUP_NMI_INTR_SAFERET %rsp
++
+ 	/*
+ 	 * Here's what our stack frame will look like:
+ 	 * +---------------------------------------------------------+
+diff --git a/arch/x86/include/asm/nospec-branch.h b/arch/x86/include/asm/nospec-branch.h
+index 353344b8bb961..26088939c69c2 100644
+--- a/arch/x86/include/asm/nospec-branch.h
++++ b/arch/x86/include/asm/nospec-branch.h
+@@ -87,6 +87,46 @@
+ 	add	$(BITS_PER_LONG/8), %_ASM_SP;		\
+ 	lfence;
+ 
++/*
++ * Helper for detecting if an interrupt occurred at an unsafe location within
++ * Safe-RET.  If Safe-RET is interrupted after the CALL or LEA the RSB may get
++ * poisoned by the interrupt handler.
++ *
++ * The Safe-RET sequence is:
++ *
++ *	CALL	L1
++ * L1:	LEA	8(%RSP), %RSP
++ * L2:	RET
++ *
++ * The C equivalent of the ASM sequence below is:
++ *
++ *	if (ptr->RIP > L2)	// After RET?
++ *		goto done;
++ *	if (ptr->RIP < L1)	// Before LEA ?
++ *		goto done;
++ *	if (ptr->RIP == L1)	// At LEA ?
++ *		ptr->RSP += 8;	// Emulate LEA
++ *	tmp = *ptr->RSP;	// Read original return IP
++ *	ptr->RIP = tmp;		// Overwrite interrupt return IP
++ *	ptr->RSP += 8;		// Emulate RET
++ *
++ * This ensures that this interrupt returns to the original return IP without
++ * resuming the interrupted safe-RET sequence.
++ */
++#define __FIXUP_INTR_SAFERET(name, ptr, rip_offs, rsp_offs)	\
++	cmpq	$(name)+5, rip_offs(ptr);			\
++	ja	2f;						\
++	cmpq	$(name), rip_offs(ptr);				\
++	jb	2f;						\
++	jne	1f;						\
++	addq	$8, rsp_offs(ptr);				\
++	1:;							\
++	movq	rsp_offs(ptr), %rdx;				\
++	movq	(%rdx), %rdx;					\
++	movq	%rdx, rip_offs(ptr);				\
++	addq	$8, rsp_offs(ptr);				\
++	2:
++
+ #ifdef __ASSEMBLY__
+ 
+ /*
+@@ -201,14 +241,29 @@
+ #endif
+ .endm
+ 
+-.macro HANDLE_INTR_SAFERET pt_regs
++.macro FIXUP_INTR_SAFERET ptr frame_offset=0
+ #ifdef CONFIG_CPU_SRSO
+-	ALTERNATIVE_2 "",							\
+-		      "call __handle_intr_saferet", X86_FEATURE_SRSO,		\
+-		      "call __handle_intr_saferet_alias", X86_FEATURE_SRSO_ALIAS
++	/* Keep the Safe-RET address relocations outside the alternative. */
++	ALTERNATIVE_2 "jmp .Ldone_\@", "", X86_FEATURE_SRSO, \
++		      "jmp .Lalias_\@", X86_FEATURE_SRSO_ALIAS
++	__FIXUP_INTR_SAFERET(srso_safe_ret, \ptr, RIP-\frame_offset+8, RSP-\frame_offset+8)
++	jmp	.Ldone_\@
++.Lalias_\@:
++	__FIXUP_INTR_SAFERET(srso_alias_safe_ret, \ptr, RIP-\frame_offset+8, RSP-\frame_offset+8)
++.Ldone_\@:
+ #endif
+ .endm
+ 
++/*
++ * Note the offsets encoding below:
++ *
++ * The IRET frame at call site in asm_exc_nmi() starts at 8(%rsp) (NMI handler
++ * users %rdx as a temp var so it pushes it on the stack on entry).
++ */
++.macro FIXUP_NMI_INTR_SAFERET fptr
++	FIXUP_INTR_SAFERET \fptr, RIP
++.endm
++
+ /*
+  * Macro to execute VERW insns that mitigate transient data sampling
+  * attacks such as MDS or TSA. On affected systems a microcode update
+@@ -288,10 +343,8 @@ extern void srso_alias_untrain_ret(void);
+ extern void entry_untrain_ret(void);
+ extern void entry_ibpb(void);
+ 
+-struct pt_regs;
+ void srso_safe_ret(void);
+ void srso_alias_safe_ret(void);
+-void handle_interrupted_saferet(struct pt_regs *regs);
+ 
+ #ifdef CONFIG_BPF_JIT
+ extern void bpf_arch_ibpb(void);
+diff --git a/arch/x86/kernel/cpu/bugs.c b/arch/x86/kernel/cpu/bugs.c
+index 04e7c4e70dcc6..662d13612ef4b 100644
+--- a/arch/x86/kernel/cpu/bugs.c
++++ b/arch/x86/kernel/cpu/bugs.c
+@@ -3438,42 +3438,3 @@ ssize_t cpu_show_vmscape(struct device *dev, struct device_attribute *attr, char
+ 	return cpu_show_common(dev, attr, buf, X86_BUG_VMSCAPE);
+ }
+ #endif
+-
+-#ifdef CONFIG_CPU_SRSO
+-/*
+- * Called during exception/interrupt entry if interrupted during the
+- * safe-RET sequence.  The safe-RET sequence consists of 3 instructions:
+- *
+- *	CALL
+- *	LEA 8(%RSP), %RSP
+- *	RET
+- *
+- * An interrupt after the CALL or after the LEA could potentially lead
+- * to branch predictor poisoning and results in the sequence not being
+- * able to be safely resumed.
+- *
+- * Therefore, modify the regs state as if the remaining part of the
+- * safe-RET sequence executed so the interrupt returns back to the
+- * desired return target, instead of the to the safe-RET sequence.
+- */
+-void noinstr handle_interrupted_saferet(struct pt_regs *regs)
+-{
+-	unsigned long rip = regs->ip;
+-
+-	if (rip == (unsigned long) srso_safe_ret ||
+-	    rip == (unsigned long) srso_alias_safe_ret) {
+-		/* Modify stack pointer as if LEA executed: */
+-		regs->sp += 8;
+-	}
+-
+-	/*
+-	 * Adjust registers as if RET executed:
+-	 *
+-	 * 1. Read the return address off the stack and into rIP:
+-	 */
+-	regs->ip = *(unsigned long *)(regs->sp);
+-
+-	/* 2. Pop rIP off the stack: */
+-	regs->sp += 8;
+-}
+-#endif /* CONFIG_CPU_SRSO */
+diff --git a/arch/x86/lib/retpoline.S b/arch/x86/lib/retpoline.S
+index 245273a394172..8716d5b8b2b93 100644
+--- a/arch/x86/lib/retpoline.S
++++ b/arch/x86/lib/retpoline.S
+@@ -7,7 +7,6 @@
+ #include <asm/alternative.h>
+ #include <asm/export.h>
+ #include <asm/nospec-branch.h>
+-#include <asm/ptrace-abi.h>
+ #include <asm/unwind_hints.h>
+ #include <asm/frame.h>
+ #include <asm/nops.h>
+@@ -119,13 +118,13 @@ SYM_START(srso_alias_safe_ret, SYM_L_GLOBAL, SYM_A_NONE)
+ 
+ 	/*
+ 	 * Tell objtool that those are not function pointers referenced by
+-	 * __handle_intr_saferet() / __handle_intr_saferet_alias(). Below too.
++	 * FIXUP_[NMI_]INTR_SAFERET(). Below too.
+ 	 */
+ 	ANNOTATE_NOENDBR
+ 
+ 	/*
+ 	 * Safe-RET sequence. If you need to change it, adjust
+-	 * handle_interrupted_saferet() too.
++	 * FIXUP_[NMI_]INTR_SAFERET() too.
+ 	 */
+ 	lea 8(%_ASM_SP), %_ASM_SP
+ 	UNWIND_HINT_FUNC
+@@ -137,64 +136,6 @@ SYM_START(srso_alias_safe_ret, SYM_L_GLOBAL, SYM_A_NONE)
+ 	int3
+ SYM_FUNC_END(srso_alias_safe_ret)
+ 
+-#ifdef CONFIG_CPU_SRSO
+-	.pushsection .noinstr.text, "ax"
+-
+-/*
+- * Out-of-line helpers for HANDLE_INTR_SAFERET.
+- *
+- * Called via ALTERNATIVE_2 from paranoid_entry / error_entry. There is one
+- * entry per SRSO variant so that each only checks its own Safe-RET range,
+- * mirroring the upstream per-feature ALTERNATIVE_2:
+- *
+- *   X86_FEATURE_SRSO       -> __handle_intr_saferet       (srso_safe_ret)
+- *   X86_FEATURE_SRSO_ALIAS -> __handle_intr_saferet_alias (srso_alias_safe_ret)
+- *
+- * If the interrupted RIP falls within the 5-byte Safe-RET sequence, emulate
+- * the remainder of the sequence by calling handle_interrupted_saferet().
+- *
+- * Stack layout on entry (CALL pushed return address):
+- *   pt_regs base at 16(%rsp), RIP field at RIP+16(%rsp)
+- *   (RIP is the pt_regs RIP offset (128) from <asm/ptrace-abi.h>; +16 = 8 for
+- *    pt_regs base at 8(%rsp) at the call site + 8 for the CALL return address)
+- *
+- * The pt_regs pointer is loaded into %rdi *before* FRAME_BEGIN so the 16(%rsp)
+- * offset does not depend on CONFIG_FRAME_POINTER (which would push %rbp and
+- * shift %rsp). FRAME_BEGIN/FRAME_END set up a frame pointer so the call to
+- * handle_interrupted_saferet() does not trip objtool's frame-pointer check on
+- * CONFIG_FRAME_POINTER builds; both are no-ops otherwise.
+- *
+- * Both entries are emitted from one macro: @safe_ret is the label at the start
+- * of the 5-byte Safe-RET sequence whose range the interrupted RIP is tested
+- * against; \@ yields a unique local label per macro instantiation.
+- */
+-.macro HANDLE_INTR_SAFERET_FN name safe_ret
+-SYM_FUNC_START(\name)
+-	UNWIND_HINT_FUNC
+-
+-	/* Load pt_regs pointer before FRAME_BEGIN adjusts %rsp. */
+-	leaq	16(%rsp), %rdi
+-	FRAME_BEGIN
+-
+-	/* Check range: [\safe_ret, \safe_ret + 5] */
+-	cmpq	$\safe_ret, RIP(%rdi)
+-	jb	.Ldone_\@
+-	cmpq	$\safe_ret + 5, RIP(%rdi)
+-	ja	.Ldone_\@
+-	lfence
+-	call	handle_interrupted_saferet
+-.Ldone_\@:
+-	FRAME_END
+-	RET
+-SYM_FUNC_END(\name)
+-.endm
+-
+-HANDLE_INTR_SAFERET_FN __handle_intr_saferet	   srso_safe_ret
+-HANDLE_INTR_SAFERET_FN __handle_intr_saferet_alias srso_alias_safe_ret
+-
+-	.popsection
+-#endif /* CONFIG_CPU_SRSO */
+-
+ 	.section .text..__x86.return_thunk
+ 
+ SYM_CODE_START(srso_alias_return_thunk)
+@@ -309,7 +250,7 @@ SYM_START(srso_untrain_ret, SYM_L_GLOBAL, SYM_A_NONE)
+ SYM_INNER_LABEL(srso_safe_ret, SYM_L_GLOBAL)
+ 	/*
+ 	 * Safe-RET sequence. If you need to change it, adjust
+-	 * handle_interrupted_saferet() too.
++	 * FIXUP_[NMI_]INTR_SAFERET() too.
+ 	 */
+ 	lea 8(%_ASM_SP), %_ASM_SP
+ 	ret
+-- 
+2.53.0
+

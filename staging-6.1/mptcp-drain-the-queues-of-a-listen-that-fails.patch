@@ -1,0 +1,75 @@
+From db38fc48b86c1e57a3bfd64badd43531e233e274 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Thu, 10 Dec 2026 11:29:17 -0500
+Subject: mptcp: drain the queues of a listen() that fails
+
+From: Chris Mason <mason@kernel.org>
+
+[ Upstream commit 767e6df884410553d22b576302e9b79487978645 ]
+
+Sockets and their network namespace can leak, if a handshake completes
+while listen() fails on an MPTCP socket that has listened before.
+
+mptcp_listen() passes the first subflow through __inet_listen_sk() to
+inet_csk_listen_start(), which sets TCP_LISTEN, then calls get_port()
+and hash(), and sets TCP_CLOSE again if either fails. Until then the
+subflow is in TCP_LISTEN, so a request sock of a previous listen() that
+still points to it can get a new child and be added to the subflow's
+accept queue. But neither close() nor the next listen() frees what is
+queued, and the earlier commit "tcp: drain the queues of a listen() that
+fails" only purges the RST queue of an MPTCP subflow, which needs
+mptcp_subflow_queue_clean() before a drain.
+
+The fix used here is to call mptcp_subflow_queue_clean() and then
+inet_csk_listen_stop() on the subflow in mptcp_listen(), if
+__inet_listen_sk() returns an error with the subflow in TCP_CLOSE.
+
+This issue has been found with the help of an LLM, and reproduced in a
+VM, with the reproducer of the previous commit, modified to use MPTCP
+sockets, on both sides. Without this patch, sockets were leaked, and
+network namespaces too when each round was in its own one, without any
+message from the kernel:
+
+  result: request socks: 10000 made, 1151 left. Sockets: 64982 made, 5755 left
+  [...]
+  result: namespaces: 1000 made, 923 taken down, 77 left
+
+Fixes: 76e2a55d1625 ("mptcp: better msk-level shutdown.")
+Cc: stable@vger.kernel.org
+Signed-off-by: Chris Mason <mason@kernel.org>
+[ Shorter comment. Add a Fixes tag. Commit message: how the issue was
+  found, and its symptoms. ]
+Signed-off-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>
+Link: https://patch.msgid.link/20261123-net-mptcp-misc-fixes-7-4-rc5-v1-2-278042217e8d@kernel.org
+Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+[ sashal: Reacquired the subflow lock on listen failure because inet_listen() releases it before returning, unlike __inet_listen_sk(). ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ net/mptcp/protocol.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/net/mptcp/protocol.c b/net/mptcp/protocol.c
+index 9d315b2c2c62e..ea69285d7f185 100644
+--- a/net/mptcp/protocol.c
++++ b/net/mptcp/protocol.c
+@@ -4069,6 +4069,17 @@ static int mptcp_listen(struct socket *sock, int backlog)
+ 	sock_set_flag(sk, SOCK_RCU_FREE);
+ 
+ 	err = ssock->ops->listen(ssock, backlog);
++	if (err) {
++		struct sock *ssk = ssock->sk;
++
++		lock_sock_nested(ssk, SINGLE_DEPTH_NESTING);
++		if (ssk->sk_state == TCP_CLOSE) {
++			/* inet_csk_listen_start() leaves this drain to MPTCP */
++			mptcp_subflow_queue_clean(sk, ssk);
++			inet_csk_listen_stop(ssk);
++		}
++		release_sock(ssk);
++	}
+ 	inet_sk_state_store(sk, inet_sk_state_load(ssock->sk));
+ 	if (!err)
+ 		mptcp_copy_inaddrs(sk, ssock->sk);
+-- 
+2.53.0
+
