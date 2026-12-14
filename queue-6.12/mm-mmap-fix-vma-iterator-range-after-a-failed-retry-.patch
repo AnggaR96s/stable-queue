@@ -1,0 +1,79 @@
+From 4b4c1efaf8afa415d91266841241878ee0f50bad Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Sun, 13 Dec 2026 16:51:27 +0700
+Subject: mm/mmap: fix VMA iterator range after a failed retry merge in
+ __mmap_region()
+
+From: Jonathan Bastari Thamrin <thamrinjonathan@gmail.com>
+
+When ->mmap() changes the VMA flags, __mmap_region() retries the merge.
+If that merge fails with -ENOMEM, it falls back to a __GFP_NOFAIL
+mas_preallocate() so that the following vma_iter_store() cannot fail.
+That preallocation relies on the iterator still describing [addr, end),
+since commit 3cb721578ad9 ("mm/mmap: fix __mmap_region() error handling
+in rare merge failure case") dropped the explicit vma_iter_config()
+there.
+
+Since commit 97f295d2d436 ("mm/vma: update VMA iterator state on error
+in new VMA merge") in 6.12.119, a failed merge that moved back to the
+previous VMA restores the iterator with vma_iter_next_range(). This
+leaves the iterator on the range after the previous VMA. That is the
+gap, which can extend past end, or, for a MAP_FIXED mapping over
+existing VMAs, the first old VMA, which is still in the tree at this
+point. Before that commit, the iterator was left on the previous VMA,
+which is not [addr, end) either.
+
+The NOFAIL preallocation is then done for the wrong range, and
+vma_iter_store() writes the new VMA with a store type computed for that
+range. In the MAP_FIXED case, old VMAs that should have been overwritten
+stay in the tree after vms_complete_munmap_vmas() frees them. This leads
+to a use-after-free of a vm_area_struct (for example in acct_collect()
+at exit) and to bad page map reports.
+
+Set the iterator back to the new VMA's range before the NOFAIL
+preallocation. This also covers a failed merge that did not move back,
+where commit_merge() left the iterator on the merged range.
+
+This needs an allocation failure in the retry merge, so it is hard to
+hit outside fault injection, which is how syzkaller found it. On
+6.12.121 with KASAN, the reproducer crashes the unpatched kernel and
+runs clean with this patch while the injected failure still hits the
+retry merge. The mm selftests map_fixed_noreplace, mremap_test,
+mremap_dontunmap, mlock2-tests and madv_populate give the same results
+before and after.
+
+This is a stable-only fix. The retry merge in __mmap_region() was
+reworked upstream after v6.12 and mainline no longer has it there;
+__mmap_new_vma() sets the iterator range right before preallocating. So
+there is no upstream commit to backport.
+
+Fixes: 3cb721578ad9 ("mm/mmap: fix __mmap_region() error handling in rare merge failure case")
+Fixes: 97f295d2d436 ("mm/vma: update VMA iterator state on error in new VMA merge")
+Cc: stable@vger.kernel.org # 6.12.y
+Signed-off-by: Jonathan Bastari Thamrin <thamrinjonathan@gmail.com>
+Reviewed-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ mm/mmap.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 388d0ab2c4907..19f5cfca23f25 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1515,6 +1515,12 @@ static unsigned long __mmap_region(struct file *file, unsigned long addr,
+ 			 * ensure the allocation for the store succeeds.
+ 			 */
+ 			if (vmg_nomem(&vmg)) {
++				/*
++				 * The failed merge can leave the iterator on
++				 * another range, so point it back at the new
++				 * VMA's range before preallocating.
++				 */
++				vma_iter_config(&vmi, addr, end);
+ 				mas_preallocate(&vmi.mas, vma,
+ 						GFP_KERNEL|__GFP_NOFAIL);
+ 			}
+-- 
+2.53.0
+
