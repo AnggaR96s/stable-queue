@@ -1,0 +1,172 @@
+From 54cc2f41d8d643f94fe225990d2996551a1bbce0 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Mon, 26 Dec 2022 12:03:17 +0000
+Subject: KVM: x86/xen: Fix SRCU/RCU usage in readers of evtchn_ports
+
+From: Paolo Bonzini <pbonzini@redhat.com>
+
+[ Upstream commit 70eae03087a3101493d9a1cf60c86c5f65600822 ]
+
+The evtchnfd structure itself must be protected by either kvm->lock or
+SRCU. Use the former in kvm_xen_eventfd_update(), since the lock is
+being taken anyway; kvm_xen_hcall_evtchn_send() instead is a reader and
+does not need kvm->lock, and is called in SRCU critical section from the
+kvm_x86_handle_exit function.
+
+It is also important to use rcu_read_{lock,unlock}() in
+kvm_xen_hcall_evtchn_send(), because idr_remove() will *not*
+use synchronize_srcu() to wait for readers to complete.
+
+Remove a superfluous if (kvm) check before calling synchronize_srcu()
+in kvm_xen_eventfd_deassign() where kvm has been dereferenced already.
+
+Co-developed-by: Michal Luczaj <mhal@rbox.co>
+Signed-off-by: Michal Luczaj <mhal@rbox.co>
+Signed-off-by: Paolo Bonzini <pbonzini@redhat.com>
+Signed-off-by: David Woodhouse <dwmw@amazon.co.uk>
+Message-Id: <20221226120320.1125390-3-dwmw2@infradead.org>
+Signed-off-by: Paolo Bonzini <pbonzini@redhat.com>
+
+Keep the existing guest argument read in the send hypercall.  The VM
+exit path holds SRCU across the lookup and delivery.
+
+The shared_info cache still needs external serialization against GPA
+changes.  Scope the mutex to each retry so that both the recheck and
+the refresh run under the lock, and the borrowed mm can be released
+directly after the loop.
+
+Stable-dep-of: d6d94b952ac4 ("KVM: x86/xen: Pin kvm->mm prior to borrowing mm when setting event channel")
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ arch/x86/kvm/xen.c | 45 ++++++++++++++++++++++-----------------------
+ 1 file changed, 22 insertions(+), 23 deletions(-)
+
+diff --git a/arch/x86/kvm/xen.c b/arch/x86/kvm/xen.c
+index f8547fa17a9c5..57c4f2ef4b7f0 100644
+--- a/arch/x86/kvm/xen.c
++++ b/arch/x86/kvm/xen.c
+@@ -1640,16 +1640,6 @@ static int kvm_xen_set_evtchn(struct kvm_xen_evtchn *xe, struct kvm *kvm)
+ 		mm_borrowed = true;
+ 	}
+ 
+-	/*
+-	 * For the irqfd workqueue, using the main kvm->lock mutex is
+-	 * fine since this function is invoked from kvm_set_irq() with
+-	 * no other lock held, no srcu. In future if it will be called
+-	 * directly from a vCPU thread (e.g. on hypercall for an IPI)
+-	 * then it may need to switch to using a leaf-node mutex for
+-	 * serializing the shared_info mapping.
+-	 */
+-	mutex_lock(&kvm->lock);
+-
+ 	/*
+ 	 * It is theoretically possible for the page to be unmapped
+ 	 * and the MMU notifier to invalidate the shared_info before
+@@ -1661,13 +1651,16 @@ static int kvm_xen_set_evtchn(struct kvm_xen_evtchn *xe, struct kvm *kvm)
+ 	 * fault and have to wait again, repeatedly.
+ 	 *
+ 	 * Conversely, the page could also have been reinstated by
+-	 * another thread before we even obtain the mutex above, so
++	 * another thread before we even obtain the mutex, so
+ 	 * check again *first* before remapping it.
+ 	 */
+ 	do {
+ 		struct gfn_to_pfn_cache *gpc = &kvm->arch.xen.shinfo_cache;
+ 		int idx;
+ 
++		/* Serialize the refresh with changes to the shared_info GPA. */
++		guard(mutex)(&kvm->lock);
++
+ 		rc = kvm_xen_set_evtchn_fast(xe, kvm);
+ 		if (rc != -EWOULDBLOCK)
+ 			break;
+@@ -1677,8 +1670,6 @@ static int kvm_xen_set_evtchn(struct kvm_xen_evtchn *xe, struct kvm *kvm)
+ 		srcu_read_unlock(&kvm->srcu, idx);
+ 	} while(!rc);
+ 
+-	mutex_unlock(&kvm->lock);
+-
+ 	if (mm_borrowed)
+ 		kthread_unuse_mm(kvm->mm);
+ 
+@@ -1801,20 +1792,23 @@ static int kvm_xen_eventfd_update(struct kvm *kvm,
+ {
+ 	u32 port = data->u.evtchn.send_port;
+ 	struct evtchnfd *evtchnfd;
++	int ret;
+ 
+ 	if (!port || port >= max_evtchn_port(kvm))
+ 		return -EINVAL;
+ 
++	/* Protect writes to evtchnfd as well as the idr lookup.  */
+ 	mutex_lock(&kvm->lock);
+ 	evtchnfd = idr_find(&kvm->arch.xen.evtchn_ports, port);
+-	mutex_unlock(&kvm->lock);
+ 
++	ret = -ENOENT;
+ 	if (!evtchnfd)
+-		return -ENOENT;
++		goto out_unlock;
+ 
+ 	/* For an UPDATE, nothing may change except the priority/vcpu */
++	ret = -EINVAL;
+ 	if (evtchnfd->type != data->u.evtchn.type)
+-		return -EINVAL;
++		goto out_unlock;
+ 
+ 	/*
+ 	 * Port cannot change, and if it's zero that was an eventfd
+@@ -1822,20 +1816,21 @@ static int kvm_xen_eventfd_update(struct kvm *kvm,
+ 	 */
+ 	if (!evtchnfd->deliver.port.port ||
+ 	    evtchnfd->deliver.port.port != data->u.evtchn.deliver.port.port)
+-		return -EINVAL;
++		goto out_unlock;
+ 
+ 	/* We only support 2 level event channels for now */
+ 	if (data->u.evtchn.deliver.port.priority != KVM_IRQ_ROUTING_XEN_EVTCHN_PRIO_2LEVEL)
+-		return -EINVAL;
++		goto out_unlock;
+ 
+-	mutex_lock(&kvm->lock);
+ 	evtchnfd->deliver.port.priority = data->u.evtchn.deliver.port.priority;
+ 	if (evtchnfd->deliver.port.vcpu_id != data->u.evtchn.deliver.port.vcpu) {
+ 		evtchnfd->deliver.port.vcpu_id = data->u.evtchn.deliver.port.vcpu;
+ 		evtchnfd->deliver.port.vcpu_idx = -1;
+ 	}
++	ret = 0;
++out_unlock:
+ 	mutex_unlock(&kvm->lock);
+-	return 0;
++	return ret;
+ }
+ 
+ /*
+@@ -1928,8 +1923,7 @@ static int kvm_xen_eventfd_deassign(struct kvm *kvm, u32 port)
+ 	if (!evtchnfd)
+ 		return -ENOENT;
+ 
+-	if (kvm)
+-		synchronize_srcu(&kvm->srcu);
++	synchronize_srcu(&kvm->srcu);
+ 	if (!evtchnfd->deliver.port.port)
+ 		eventfd_ctx_put(evtchnfd->deliver.eventfd.ctx);
+ 	kfree(evtchnfd);
+@@ -2014,8 +2008,13 @@ static bool kvm_xen_hcall_evtchn_send(struct kvm_vcpu *vcpu, u64 param, u64 *r)
+ 		return true;
+ 	}
+ 
+-	/* The evtchn_ports idr is protected by vcpu->kvm->srcu */
++	/*
++	 * evtchnfd is protected by kvm->srcu; the idr lookup instead
++	 * is protected by RCU.
++	 */
++	rcu_read_lock();
+ 	evtchnfd = idr_find(&vcpu->kvm->arch.xen.evtchn_ports, send.port);
++	rcu_read_unlock();
+ 	if (!evtchnfd)
+ 		return false;
+ 
+-- 
+2.53.0
+
