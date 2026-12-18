@@ -1,0 +1,224 @@
+From 3983930f38228b3b1f381c0248c890fb5ee6a391 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Tue, 15 Dec 2026 13:50:18 -0500
+Subject: can: raw: use a private mutex instead of lock_sock()
+
+From: Oliver Hartkopp <socketcan@hartkopp.net>
+
+[ Upstream commit f7c5b6e1968449bf4c9ca7f25b1d70b385c313e3 ]
+
+raw_notify() takes lock_sock() of the sockets that are bound to a
+vanishing CAN device while holding RTNL. Any path that holds the socket
+lock while accessing user space can therefore block RTNL. Since
+commit 43c973a0887d ("can: raw, isotp: copy socket options outside of
+lock_sock()") the CAN_RAW specific socket options copy their values
+outside of the socket lock, but the generic SOL_SOCKET options in
+sk_setsockopt() and sk_getsockopt() still access user space under
+sockopt_lock_sock(), e.g. for SO_ATTACH_FILTER, SO_LINGER or SO_TXTIME.
+A stalled copy, e.g. on a FUSE backed mapping, then blocks raw_notify()
+and RTNL on the unregistration or namespace change of the bound CAN
+device.
+
+CAN_RAW only uses lock_sock() to serialize its own state: the binding,
+the filters and the CAN_RAW socket options. It does not use the socket
+backlog, as raw_rcv() queues the frames directly to the socket.
+
+Replace lock_sock() with the mutex conf_lock in struct raw_sock. The
+generic socket options do not take this mutex, so they can not block
+raw_notify() anymore. No user space access happens while the mutex is
+held. The memory allocations for the CAN receivers in can_rx_register()
+are still done under the mutex, as they have been under lock_sock()
+before.
+
+Sashiko suggested to hold not only the filter copy in raw_getsockopt()
+under the new conf_lock mutex but to also protect ro->raw_vcid_opts.
+This change will be addressed in a follow-up patch as it goes beyond a
+simple lock replacement intended for stable.
+
+Fixes: c18ce101f2e4 ("[CAN]: Add raw protocol")
+Cc: stable@vger.kernel.org # depends on "can: raw, isotp: copy socket options outside of lock_sock()"
+Tested-by: Oliver Hartkopp <socketcan@hartkopp.net>
+Signed-off-by: Oliver Hartkopp <socketcan@hartkopp.net>
+Link: https://patch.msgid.link/20261120-can-bcmlock-memcg-v7-3-f6b84f5257b1@hartkopp.net
+Signed-off-by: Marc Kleine-Budde <mkl@pengutronix.de>
+[ sashal: Applied conf_lock separately in the filter and error mask cases because raw_setsockopt_locked() is absent. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ net/can/raw.c | 42 ++++++++++++++++++++++++------------------
+ 1 file changed, 24 insertions(+), 18 deletions(-)
+
+diff --git a/net/can/raw.c b/net/can/raw.c
+index 9138fbcd0027c..f8334b1e45ac1 100644
+--- a/net/can/raw.c
++++ b/net/can/raw.c
+@@ -99,6 +99,7 @@ struct raw_sock {
+ 	struct can_filter *filter; /* pointer to filter(s) */
+ 	can_err_mask_t err_mask;
+ 	struct uniqframe __percpu *uniq;
++	struct mutex conf_lock; /* protects bind, filters and err_mask */
+ };
+ 
+ static LIST_HEAD(raw_notifier_list);
+@@ -290,7 +291,7 @@ static void raw_notify(struct raw_sock *ro, unsigned long msg,
+ 
+ 	/* Lockless fast path, ro->bind_dev covers a concurrent bind().
+ 	 * Read it before ro->dev, pairs with smp_store_release() in
+-	 * raw_bind(). A stale ro->bind_dev only costs a lock_sock().
++	 * raw_bind(). A stale ro->bind_dev only costs a mutex_lock().
+ 	 */
+ 	bind_dev = smp_load_acquire(&ro->bind_dev);
+ 	if (READ_ONCE(ro->dev) != dev &&
+@@ -299,9 +300,9 @@ static void raw_notify(struct raw_sock *ro, unsigned long msg,
+ 
+ 	switch (msg) {
+ 	case NETDEV_UNREGISTER:
+-		lock_sock(sk);
++		mutex_lock(&ro->conf_lock);
+ 		if (ro->dev != dev) {
+-			release_sock(sk);
++			mutex_unlock(&ro->conf_lock);
+ 			break;
+ 		}
+ 
+@@ -322,7 +323,7 @@ static void raw_notify(struct raw_sock *ro, unsigned long msg,
+ 		sk->sk_err = ENODEV;
+ 		if (!sock_flag(sk, SOCK_DEAD))
+ 			sk_error_report(sk);
+-		release_sock(sk);
++		mutex_unlock(&ro->conf_lock);
+ 		break;
+ 
+ 	case NETDEV_DOWN:
+@@ -372,6 +373,7 @@ static int raw_init(struct sock *sk)
+ 	ro->ifindex          = 0;
+ 	ro->dev              = NULL;
+ 	ro->bind_dev         = NULL;
++	mutex_init(&ro->conf_lock);
+ 
+ 	/* set default filter to single entry dfilter */
+ 	ro->dfilter.can_id   = 0;
+@@ -420,7 +422,7 @@ static int raw_release(struct socket *sock)
+ 	list_del(&ro->notifier);
+ 	spin_unlock(&raw_notifier_lock);
+ 
+-	lock_sock(sk);
++	mutex_lock(&ro->conf_lock);
+ 
+ 	/* remove current filters & unregister
+ 	 * the tracked reference ro->dev keeps the device's receive lists
+@@ -443,11 +445,11 @@ static int raw_release(struct socket *sock)
+ 	ro->dev = NULL;
+ 	ro->count = 0;
+ 
++	mutex_unlock(&ro->conf_lock);
++
+ 	sock_orphan(sk);
+ 	sock->sk = NULL;
+ 
+-	release_sock(sk);
+-
+ 	sock_put(sk);
+ 
+ 	return 0;
+@@ -468,8 +470,8 @@ static int raw_bind(struct socket *sock, struct sockaddr *uaddr, int len)
+ 	if (addr->can_family != AF_CAN)
+ 		return -EINVAL;
+ 
+-	/* lock_sock() serializes the binding with raw_notify() */
+-	lock_sock(sk);
++	/* ro->conf_lock serializes the binding with raw_notify() */
++	mutex_lock(&ro->conf_lock);
+ 
+ 	if (ro->bound && addr->can_ifindex == ro->ifindex)
+ 		goto out;
+@@ -550,7 +552,7 @@ static int raw_bind(struct socket *sock, struct sockaddr *uaddr, int len)
+ 			sk_error_report(sk);
+ 	}
+ 
+-	release_sock(sk);
++	mutex_unlock(&ro->conf_lock);
+ 
+ 	return err;
+ }
+@@ -587,6 +589,10 @@ static int raw_setsockopt(struct socket *sock, int level, int optname,
+ 	if (level != SOL_CAN_RAW)
+ 		return -EINVAL;
+ 
++	/* Copy the option values from user space before taking ro->conf_lock,
++	 * so a stalled copy can not block raw_notify() waiting for
++	 * ro->conf_lock under RTNL.
++	 */
+ 	switch (optname) {
+ 	case CAN_RAW_FILTER:
+ 		if (optlen % sizeof(struct can_filter) != 0)
+@@ -607,11 +613,11 @@ static int raw_setsockopt(struct socket *sock, int level, int optname,
+ 				return -EFAULT;
+ 		}
+ 
+-		lock_sock(sk);
++		mutex_lock(&ro->conf_lock);
+ 
+ 		/* The reg_state check is only a shortcut: On a concurrent
+ 		 * unregistration or namespace change raw_notify() waits for
+-		 * lock_sock() and removes the filters set here.
++		 * ro->conf_lock and removes the filters set here.
+ 		 */
+ 		dev = ro->dev;
+ 		if (ro->bound && dev &&
+@@ -655,7 +661,7 @@ static int raw_setsockopt(struct socket *sock, int level, int optname,
+ 		ro->count  = count;
+ 
+  out_fil:
+-		release_sock(sk);
++		mutex_unlock(&ro->conf_lock);
+ 
+ 		break;
+ 
+@@ -668,7 +674,7 @@ static int raw_setsockopt(struct socket *sock, int level, int optname,
+ 
+ 		err_mask &= CAN_ERR_MASK;
+ 
+-		lock_sock(sk);
++		mutex_lock(&ro->conf_lock);
+ 
+ 		/* lockless shortcut, see CAN_RAW_FILTER */
+ 		dev = ro->dev;
+@@ -696,7 +702,7 @@ static int raw_setsockopt(struct socket *sock, int level, int optname,
+ 		ro->err_mask = err_mask;
+ 
+  out_err:
+-		release_sock(sk);
++		mutex_unlock(&ro->conf_lock);
+ 
+ 		break;
+ 
+@@ -780,7 +786,7 @@ static int raw_getsockopt(struct socket *sock, int level, int optname,
+ 		struct can_filter *filter = NULL;
+ 		int fsize = 0;
+ 
+-		lock_sock(sk);
++		mutex_lock(&ro->conf_lock);
+ 		if (ro->count > 0) {
+ 			fsize = ro->count * sizeof(struct can_filter);
+ 
+@@ -791,7 +797,7 @@ static int raw_getsockopt(struct socket *sock, int level, int optname,
+ 			} else {
+ 				if (len > fsize)
+ 					len = fsize;
+-				/* copy to user space after release_sock() */
++				/* copy to user space after mutex_unlock() */
+ 				filter = kmemdup(ro->filter, len, GFP_KERNEL);
+ 				if (!filter)
+ 					err = -ENOMEM;
+@@ -799,7 +805,7 @@ static int raw_getsockopt(struct socket *sock, int level, int optname,
+ 		} else {
+ 			len = 0;
+ 		}
+-		release_sock(sk);
++		mutex_unlock(&ro->conf_lock);
+ 
+ 		if (err == -ERANGE) {
+ 			if (put_user(fsize, optlen))
+-- 
+2.53.0
+

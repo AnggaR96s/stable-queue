@@ -1,0 +1,121 @@
+From ef8dbc0118c91d70a4b5e75c8ecec9b00aa7b912 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Wed, 9 Dec 2026 01:31:13 +0800
+Subject: regulator: s2mps11: fix use-after-free in
+ devm_of_regulator_put_matches()
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+From: Baiting Jiang <jbt24@mails.tsinghua.edu.cn>
+
+In mainline (v7.0+), commit 5b3c95739d67 ("regulator: s2mps11: update node
+parsing (allow -supply properties)") refactored s2mps11 to let the
+regulator core handle DT parsing, dropping rdata and of_regulator_match().
+Because that refactoring is a large feature change unsuitable for stable
+backporting, this is a minimal stable-only fix for 6.6.y.
+
+In s2mps11_pmic_probe(), rdata is allocated with kcalloc(), passed to
+s2mps11_pmic_dt_parse() -> of_regulator_match(), and unconditionally freed
+via kfree(rdata) before returning. However, of_regulator_match() registers
+devm_of_regulator_put_matches(), which stores the raw matches pointer
+(rdata) without copying the array.
+
+When devres_release_all() later runs -- on probe failure or device
+unbind -- devm_of_regulator_put_matches() iterates over the freed rdata
+array and calls of_node_put() on stale pointers, causing a slab
+use-after-free:
+
+  BUG: KASAN: slab-use-after-free in devm_of_regulator_put_matches+0x67/0xa0
+  Read of size 8 at addr 000000008cd60018 by task kworker/u2:0/7
+
+  Call Trace:
+   devm_of_regulator_put_matches+0x67/0xa0
+   devres_release_all+0x132/0x1b0
+   device_unbind_cleanup+0x31/0xf0
+   really_probe+0x318/0x3a0
+
+  Allocated by task 7:
+   __kmalloc+0x6f/0xa0
+   s2mps11_pmic_probe+0x218/0x630
+   platform_probe+0x7b/0xe0
+
+  Freed by task 7:
+   kfree+0x6b/0x90
+   s2mps11_pmic_probe+0x507/0x630
+   platform_probe+0x7b/0xe0
+
+This is the same lifetime bug fixed for max20086 in commit 6b0cd72757c6
+("regulator: max20086: fix invalid memory access").
+
+Fix this by allocating rdata with devm_kcalloc() and dropping the explicit
+kfree(rdata) exit path. Because rdata is added to devres before
+of_regulator_match(), LIFO teardown ensures devm_of_regulator_put_matches()
+runs before rdata is freed.
+
+Reproduced and verified on 6.6.y under ARCH=um with CONFIG_KASAN=y on
+both probe failure and normal device unbind paths.
+
+Fixes: 13b3fde808ed ("regulator: core: Use devres for releasing of_regulator_match of_nodes")
+Signed-off-by: Baiting Jiang <jbt24@mails.tsinghua.edu.cn>
+Reviewed-by: André Draszik <andre.draszik@linaro.org>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/regulator/s2mps11.c | 14 +++++---------
+ 1 file changed, 5 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/regulator/s2mps11.c b/drivers/regulator/s2mps11.c
+index 570b61420f3ac..69c9fd372e216 100644
+--- a/drivers/regulator/s2mps11.c
++++ b/drivers/regulator/s2mps11.c
+@@ -1170,7 +1170,7 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
+ 	if (!s2mps11->ext_control_gpiod)
+ 		return -ENOMEM;
+ 
+-	rdata = kcalloc(rdev_num, sizeof(*rdata), GFP_KERNEL);
++	rdata = devm_kcalloc(&pdev->dev, rdev_num, sizeof(*rdata), GFP_KERNEL);
+ 	if (!rdata)
+ 		return -ENOMEM;
+ 
+@@ -1179,7 +1179,7 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
+ 
+ 	ret = s2mps11_pmic_dt_parse(pdev, rdata, s2mps11, rdev_num);
+ 	if (ret)
+-		goto out;
++		return ret;
+ 
+ 	platform_set_drvdata(pdev, s2mps11);
+ 
+@@ -1201,10 +1201,9 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
+ 		regulator = devm_regulator_register(&pdev->dev,
+ 						&regulators[i], &config);
+ 		if (IS_ERR(regulator)) {
+-			ret = PTR_ERR(regulator);
+ 			dev_err(&pdev->dev, "regulator init failed for %d\n",
+ 				i);
+-			goto out;
++			return PTR_ERR(regulator);
+ 		}
+ 
+ 		if (config.ena_gpiod) {
+@@ -1214,15 +1213,12 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
+ 				dev_err(&pdev->dev,
+ 						"failed to enable GPIO control over %s: %d\n",
+ 						regulator->desc->name, ret);
+-				goto out;
++				return ret;
+ 			}
+ 		}
+ 	}
+ 
+-out:
+-	kfree(rdata);
+-
+-	return ret;
++	return 0;
+ }
+ 
+ static const struct platform_device_id s2mps11_pmic_id[] = {
+-- 
+2.53.0
+

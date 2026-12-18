@@ -1,0 +1,155 @@
+From fd245a2b64ec2af8671a9bb57d70265c0c009a77 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Tue, 15 Dec 2026 17:10:07 -0500
+Subject: gpiolib: cdev: don't sleep in the SRCU read section in read()
+
+From: Adrian Ambrozewicz <aambrozewicz@nvidia.com>
+
+[ Upstream commit a3a1dbaf7460ad69d3c8d01d42832411531bc4d8 ]
+
+linereq_read(), lineevent_read() and lineinfo_watch_read() stay in the
+gdev->srcu read section while they sleep waiting for an event, so
+gpiochip_remove() blocks in synchronize_srcu() until an event arrives
+or the reader is signalled. The device lock is held meanwhile, which
+also blocks device_shutdown():
+
+  task:init state:D stack:0 pid:1 tgid:1 ppid:0
+  Call Trace:
+   __synchronize_srcu
+   gpiochip_remove
+   devres_release_all
+   device_release_driver_internal
+   platform_device_unregister
+   gpio_sim_device_deactivate
+
+Check the chip in a scoped SRCU section only; nothing after the check
+dereferences it. End the wait once the chip is gone, and return -ENODEV
+if there is no event to report.
+
+Reproduced with gpio-sim: setting "live" to 0 hangs while a reader is
+blocked in read() on a line request; with this change, the write
+returns at once and read() fails with -ENODEV.
+
+Fixes: bdbbae241a04 ("gpiolib: protect the GPIO device against being dropped while in use by user-space")
+Cc: stable@vger.kernel.org
+Reviewed-by: Kent Gibson <warthog618@gmail.com>
+Signed-off-by: Adrian Ambrozewicz <aambrozewicz@nvidia.com>
+Link: https://patch.msgid.link/20261124-gpiolib-chip-removal-v8-4-aambrozewicz@nvidia.com
+Signed-off-by: Bartosz Golaszewski <bartosz.golaszewski@oss.qualcomm.com>
+[ sashal: Adapted the upstream SRCU guards to the existing call_read_locked() helper. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/gpio/gpiolib-cdev.c | 42 +++++++++++++++++++++----------------
+ 1 file changed, 24 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/gpio/gpiolib-cdev.c b/drivers/gpio/gpiolib-cdev.c
+index 7d0af1b073d1b..f2b597969e6c6 100644
+--- a/drivers/gpio/gpiolib-cdev.c
++++ b/drivers/gpio/gpiolib-cdev.c
+@@ -94,13 +94,13 @@ static ssize_t call_read_locked(struct file *file, char __user *buf,
+ 				size_t count, loff_t *f_ps,
+ 				struct gpio_device *gdev, read_fn func)
+ {
+-	ssize_t ret;
+-
+-	down_read(&gdev->sem);
+-	ret = func(file, buf, count, f_ps);
+-	up_read(&gdev->sem);
++	/* Holding SRCU while waiting for events would stall gpiochip_remove(). */
++	scoped_guard(srcu, &gdev->srcu) {
++		if (!READ_ONCE(gdev->chip))
++			return -ENODEV;
++	}
+ 
+-	return ret;
++	return func(file, buf, count, f_ps);
+ }
+ 
+ /*
+@@ -1704,9 +1704,6 @@ static ssize_t linereq_read_unlocked(struct file *file, char __user *buf,
+ 	ssize_t bytes_read = 0;
+ 	int ret;
+ 
+-	if (!lr->gdev->chip)
+-		return -ENODEV;
+-
+ 	if (count < sizeof(le))
+ 		return -EINVAL;
+ 
+@@ -1724,11 +1721,16 @@ static ssize_t linereq_read_unlocked(struct file *file, char __user *buf,
+ 			}
+ 
+ 			ret = wait_event_interruptible_locked(lr->wait,
+-					!kfifo_is_empty(&lr->events));
++					!kfifo_is_empty(&lr->events) ||
++					!READ_ONCE(lr->gdev->chip));
+ 			if (ret) {
+ 				spin_unlock(&lr->wait.lock);
+ 				return ret;
+ 			}
++			if (kfifo_is_empty(&lr->events)) {
++				spin_unlock(&lr->wait.lock);
++				return -ENODEV;
++			}
+ 		}
+ 
+ 		ret = kfifo_out(&lr->events, &le, 1);
+@@ -2062,9 +2064,6 @@ static ssize_t lineevent_read_unlocked(struct file *file, char __user *buf,
+ 	ssize_t ge_size;
+ 	int ret;
+ 
+-	if (!le->gdev->chip)
+-		return -ENODEV;
+-
+ 	/*
+ 	 * When compatible system call is being used the struct gpioevent_data,
+ 	 * in case of at least ia32, has different size due to the alignment
+@@ -2095,11 +2094,16 @@ static ssize_t lineevent_read_unlocked(struct file *file, char __user *buf,
+ 			}
+ 
+ 			ret = wait_event_interruptible_locked(le->wait,
+-					!kfifo_is_empty(&le->events));
++					!kfifo_is_empty(&le->events) ||
++					!READ_ONCE(le->gdev->chip));
+ 			if (ret) {
+ 				spin_unlock(&le->wait.lock);
+ 				return ret;
+ 			}
++			if (kfifo_is_empty(&le->events)) {
++				spin_unlock(&le->wait.lock);
++				return -ENODEV;
++			}
+ 		}
+ 
+ 		ret = kfifo_out(&le->events, &ge, 1);
+@@ -2809,9 +2813,6 @@ static ssize_t lineinfo_watch_read_unlocked(struct file *file, char __user *buf,
+ 	int ret;
+ 	size_t event_size;
+ 
+-	if (!cdev->gdev->chip)
+-		return -ENODEV;
+-
+ #ifndef CONFIG_GPIO_CDEV_V1
+ 	event_size = sizeof(struct gpio_v2_line_info_changed);
+ 	if (count < event_size)
+@@ -2832,11 +2833,16 @@ static ssize_t lineinfo_watch_read_unlocked(struct file *file, char __user *buf,
+ 			}
+ 
+ 			ret = wait_event_interruptible_locked(cdev->wait,
+-					!kfifo_is_empty(&cdev->events));
++					!kfifo_is_empty(&cdev->events) ||
++					!READ_ONCE(cdev->gdev->chip));
+ 			if (ret) {
+ 				spin_unlock(&cdev->wait.lock);
+ 				return ret;
+ 			}
++			if (kfifo_is_empty(&cdev->events)) {
++				spin_unlock(&cdev->wait.lock);
++				return -ENODEV;
++			}
+ 		}
+ #ifdef CONFIG_GPIO_CDEV_V1
+ 		/* must be after kfifo check so watch_abi_version is set */
+-- 
+2.53.0
+

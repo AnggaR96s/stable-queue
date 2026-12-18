@@ -1,0 +1,145 @@
+From 173a017896bfa18e224a24832c5dfa592ede2280 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Tue, 15 Dec 2026 16:48:04 -0500
+Subject: dma-buf/dma-fence: Prevent misordering for error checks
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+From: Philipp Stanner <phasta@kernel.org>
+
+[ Upstream commit 878c885830ef004a32e8974c4d1ae14e2ea30c5a ]
+
+Many users of dma_fence do things like:
+
+// Thread A
+dma_fence_set_error(f, -EINVAL);
+dma_fence_signal(f); // <- test_and_set_bit() orders against the above.
+
+// Thread B
+if (dma_fence_is_signaled(f)) // <- Does test_bit(), no ordering.
+	pr_info("err: %i\n", f->error); // <- Can be loaded first.
+
+There is no memory ordering between reading of the signaled-bit and
+reading of the error code. This can result in outdated, wrong error
+codes being evaluated by the user. That's a significant bug when we
+consider that fences' purpose is to propagate the state of jobs running
+on hardware.
+
+dma_fence_get_status() does take the fence lock, presumably to ensure
+ordering, but it is broken, too, because the read misordering can simply
+happen within the critical section.
+
+It's not entirely clear since when this bug exists, but at least since
+dma_fence_get_status() was added, which is why its birth commit is
+marked as the Fixes commit here.
+
+Ensure ordering for everyone evaluating the error code centrally by
+using test_bit_acquire() in dma_fence_test_signaled_flag().
+
+Cc: stable@vger.kernel.org
+Fixes: d6c99f4bf093 ("dma-fence: Wrap querying the fence->status")
+Reviewed-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Philipp Stanner <phasta@kernel.org>
+Link: https://patch.msgid.link/20261120111615.2940647-2-phasta@kernel.org
+[ sashal: Updated eight direct test_bit() calls because dma_fence_test_signaled_flag() is absent. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/dma-buf/dma-fence.c | 12 ++++++------
+ include/linux/dma-fence.h   |  8 ++++++--
+ 2 files changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/dma-buf/dma-fence.c b/drivers/dma-buf/dma-fence.c
+index 14426a93b29a0..a50e3df04887e 100644
+--- a/drivers/dma-buf/dma-fence.c
++++ b/drivers/dma-buf/dma-fence.c
+@@ -545,7 +545,7 @@ void dma_fence_release(struct kref *kref)
+ 	trace_dma_fence_destroy(fence);
+ 
+ 	if (WARN(!list_empty(&fence->cb_list) &&
+-		 !test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags),
++		 !test_bit_acquire(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags),
+ 		 "Fence %s:%s:%llx:%llx released with pending signals!\n",
+ 		 fence->ops->get_driver_name(fence),
+ 		 fence->ops->get_timeline_name(fence),
+@@ -594,7 +594,7 @@ static bool __dma_fence_enable_signaling(struct dma_fence *fence)
+ 	was_set = test_and_set_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT,
+ 				   &fence->flags);
+ 
+-	if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
++	if (test_bit_acquire(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
+ 		return false;
+ 
+ 	if (!was_set && fence->ops->enable_signaling) {
+@@ -658,7 +658,7 @@ int dma_fence_add_callback(struct dma_fence *fence, struct dma_fence_cb *cb,
+ 	if (WARN_ON(!fence || !func))
+ 		return -EINVAL;
+ 
+-	if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
++	if (test_bit_acquire(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
+ 		INIT_LIST_HEAD(&cb->node);
+ 		return -ENOENT;
+ 	}
+@@ -775,7 +775,7 @@ dma_fence_default_wait(struct dma_fence *fence, bool intr, signed long timeout)
+ 
+ 	spin_lock_irqsave(fence->lock, flags);
+ 
+-	if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
++	if (test_bit_acquire(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
+ 		goto out;
+ 
+ 	if (intr && signal_pending(current)) {
+@@ -792,7 +792,7 @@ dma_fence_default_wait(struct dma_fence *fence, bool intr, signed long timeout)
+ 	cb.task = current;
+ 	list_add(&cb.base.node, &fence->cb_list);
+ 
+-	while (!test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags) && ret > 0) {
++	while (!test_bit_acquire(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags) && ret > 0) {
+ 		if (intr)
+ 			__set_current_state(TASK_INTERRUPTIBLE);
+ 		else
+@@ -824,7 +824,7 @@ dma_fence_test_signaled_any(struct dma_fence **fences, uint32_t count,
+ 
+ 	for (i = 0; i < count; ++i) {
+ 		struct dma_fence *fence = fences[i];
+-		if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
++		if (test_bit_acquire(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
+ 			if (idx)
+ 				*idx = i;
+ 			return true;
+diff --git a/include/linux/dma-fence.h b/include/linux/dma-fence.h
+index 40f2c2e0c7168..54bf2ac5c79f6 100644
+--- a/include/linux/dma-fence.h
++++ b/include/linux/dma-fence.h
+@@ -47,6 +47,10 @@ struct dma_fence_cb;
+  * atomic ops (bit_*), so taking the spinlock will not be needed most
+  * of the time.
+  *
++ * Testing DMA_FENCE_FLAG_SIGNALED_BIT with test_bit_acquire() pairs with
++ * test_and_set_bit() in dma_fence_signal_timestamp_locked() so readers
++ * see stores made before signaling, including the write to @error.
++ *
+  * DMA_FENCE_FLAG_SIGNALED_BIT - fence is already signaled
+  * DMA_FENCE_FLAG_TIMESTAMP_BIT - timestamp recorded for fence signaling
+  * DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT - enable_signaling might have been called
+@@ -419,7 +423,7 @@ void dma_fence_enable_sw_signaling(struct dma_fence *fence);
+ static inline bool
+ dma_fence_is_signaled_locked(struct dma_fence *fence)
+ {
+-	if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
++	if (test_bit_acquire(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
+ 		return true;
+ 
+ 	if (fence->ops->signaled && fence->ops->signaled(fence)) {
+@@ -449,7 +453,7 @@ dma_fence_is_signaled_locked(struct dma_fence *fence)
+ static inline bool
+ dma_fence_is_signaled(struct dma_fence *fence)
+ {
+-	if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
++	if (test_bit_acquire(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
+ 		return true;
+ 
+ 	if (fence->ops->signaled && fence->ops->signaled(fence)) {
+-- 
+2.53.0
+

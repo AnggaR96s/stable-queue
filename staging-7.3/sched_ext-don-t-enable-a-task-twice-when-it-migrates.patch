@@ -1,0 +1,103 @@
+From 45b210ada92c54616dd40b86860253ee3960c689 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Wed, 16 Dec 2026 23:45:14 +0800
+Subject: sched_ext: Don't enable a task twice when it migrates during fork
+
+From: Hang Zhengyang <hang.zhengyang1010@gmail.com>
+
+commit c65f28c86c4b80643df67e5835c2f6fc3e9dbefa upstream.
+
+A cgroup.procs write can migrate a new task between cgroup_post_fork()
+and scx_post_fork(), while it is still in SCX_TASK_INIT. If the new
+cgroup belongs to another scheduler, scx_rehome_task() sets the task
+READY there and, on the ext class, enables it. scx_post_fork() then does
+the same again, so ops.enable() runs twice, or the state check warns
+about READY -> READY.
+
+Leave such a task at INIT in scx_rehome_task() and let scx_post_fork()
+finish it under the rq lock, as the previous patch made it do.
+
+Fixes: bf9dee58ab56 ("sched_ext: Re-home tasks on cgroup migration")
+Cc: stable@vger.kernel.org # v7.3+
+Signed-off-by: Hang Zhengyang <hang.zhengyang1010@gmail.com>
+Signed-off-by: Tejun Heo <tj@kernel.org>
+[ chengyang: context only, 7.3's scx_rehome_task() takes the
+  sched_change guard without scx_prepare_task_sched_change() ]
+Signed-off-by: Cheng-Yang Chou <cheng-yang.chou@linux.dev>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ kernel/sched/ext/ext.c |  8 ++++----
+ kernel/sched/ext/sub.c | 27 ++++++++++++++++++++-------
+ 2 files changed, 24 insertions(+), 11 deletions(-)
+
+diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
+index b1114d6403fa6..4bb8c5b48e67b 100644
+--- a/kernel/sched/ext/ext.c
++++ b/kernel/sched/ext/ext.c
+@@ -4431,10 +4431,10 @@ void scx_post_fork(struct task_struct *p)
+ 		 * Enable @p now if it is on the ext class. Otherwise,
+ 		 * switching_to_scx() enables it if it ever switches over.
+ 		 *
+-		 * A class switch before this point leaves enabling @p to us.
+-		 * Set %READY and test the class under the rq lock it holds, so
+-		 * that it can't run between the two and enable @p twice or not
+-		 * at all.
++		 * Only we move @p from %INIT to %READY. Until then, a class
++		 * switch or a re-home leaves enabling @p to us. Set %READY and
++		 * test the class under the rq lock they hold, so that neither
++		 * can run between the two and enable @p twice or not at all.
+ 		 */
+ 		rq = task_rq_lock(p, &rf);
+ 		scx_set_task_state(p, SCX_TASK_READY);
+diff --git a/kernel/sched/ext/sub.c b/kernel/sched/ext/sub.c
+index 8321a79d7d00e..43cd69bd2f835 100644
+--- a/kernel/sched/ext/sub.c
++++ b/kernel/sched/ext/sub.c
+@@ -1467,24 +1467,37 @@ void drain_descendants(struct scx_sched *sch)
+  * @to: sched taking over @p, @p's init on it already complete
+  * @p: task to re-home
+  *
+- * Exit @p from its current sched and switch it over to @to, overriding the
+- * state to %SCX_TASK_READY to account for the already completed init. A task
+- * on a non-ext class, possible under an %SCX_OPS_SWITCH_PARTIAL root, stays
+- * %READY and is enabled by switching_to_scx() if it switches over.
++ * Exit @p from its current sched and switch it over to @to, normally overriding
++ * the state to %SCX_TASK_READY to account for the already completed init. A
++ * task on a non-ext class, possible under an %SCX_OPS_SWITCH_PARTIAL root,
++ * stays %READY and is enabled by switching_to_scx() if it switches over.
++ *
++ * The exception is a task still being forked, which a cgroup migration can
++ * reach between cgroup_post_fork() and scx_post_fork(), at %SCX_TASK_INIT.
++ * scx_post_fork() makes @p %READY on @to and enables it if it is on the ext
++ * class, so leave @p at %INIT. Making @p %READY here too would enable it twice
++ * or trigger a READY -> READY validation failure.
+  */
+ static void scx_rehome_task(struct scx_sched *to, struct task_struct *p)
+ {
++	u32 state;
++
+ 	lockdep_assert_held(&p->pi_lock);
+ 	lockdep_assert_rq_held(task_rq(p));
+ 
++	/* the exit and re-init below overwrite it, read it first */
++	state = scx_get_task_state(p);
++
+ 	scoped_guard (sched_change, p, DEQUEUE_SAVE | DEQUEUE_MOVE) {
+ 		scx_disable_and_exit_task(scx_task_sched(p), p);
+ 		scx_set_task_state(p, SCX_TASK_INIT_BEGIN);
+ 		scx_set_task_state(p, SCX_TASK_INIT);
+ 		scx_set_task_sched(p, to);
+-		scx_set_task_state(p, SCX_TASK_READY);
+-		if (p->sched_class == &ext_sched_class)
+-			scx_enable_task(to, p);
++		if (state != SCX_TASK_INIT) {
++			scx_set_task_state(p, SCX_TASK_READY);
++			if (p->sched_class == &ext_sched_class)
++				scx_enable_task(to, p);
++		}
+ 	}
+ }
+ 
+-- 
+2.53.0
+

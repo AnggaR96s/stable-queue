@@ -1,0 +1,99 @@
+From f0f2f9a4ad2ff5873edc8242ea16e3abfc3c4e9a Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Tue, 15 Dec 2026 10:22:51 -0500
+Subject: ext4: propagate errors from fast commit block cleanup
+
+From: lty <781735889@qq.com>
+
+[ Upstream commit 4a5cc4d1a7f0b22fef7e42e6fbedd4c41ff7ac77 ]
+
+ext4_ext_clear_bb() stops scanning when ext4_map_blocks() fails, but it
+returns success to its caller. It also ignores failures from extent lookup
+and replay-region allocation. ext4_fc_replay_inode() ignores the helper
+result and continues replay with stale block bitmap accounting.
+
+Propagate all cleanup errors from ext4_ext_clear_bb() and abort inode
+replay when cleanup fails.
+
+Fixes: 8016e29f4362 ("ext4: fast commit recovery path")
+Cc: stable@vger.kernel.org
+Testing: QEMU fast-commit replay with an injected -EIO at the
+ext4_ext_clear_bb() mapping call. The unpatched kernel completed recovery
+and e2fsck reported a free-block count mismatch; the patched kernel aborted
+recovery with EIO. Also built the ext4 target objects with the expanded
+error paths.
+
+Signed-off-by: lty <781735889@qq.com>
+Link: https://patch.msgid.link/tencent_FBD69AA6034FE7AF98BC3B90CB1EF012C106@qq.com
+Signed-off-by: Theodore Ts'o <tytso@mit.edu>
+[ sashal: Adapted error handling in ext4_ext_clear_bb() to preserve per-iteration extent path cleanup. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ fs/ext4/extents.c     | 28 +++++++++++++++++-----------
+ fs/ext4/fast_commit.c |  5 ++++-
+ 2 files changed, 21 insertions(+), 12 deletions(-)
+
+diff --git a/fs/ext4/extents.c b/fs/ext4/extents.c
+index 7eeb3e823f16b..aa835e9d627c8 100644
+--- a/fs/ext4/extents.c
++++ b/fs/ext4/extents.c
+@@ -6202,22 +6202,28 @@ int ext4_ext_clear_bb(struct inode *inode)
+ 		map.m_len = end - cur;
+ 		ret = ext4_map_blocks(NULL, inode, &map, 0);
+ 		if (ret < 0)
+-			break;
++			return ret;
+ 		if (ret > 0) {
+ 			path = ext4_find_extent(inode, map.m_lblk, NULL, 0);
+-			if (!IS_ERR_OR_NULL(path)) {
+-				for (j = 0; j < path->p_depth; j++) {
+-
+-					ext4_mb_mark_bb(inode->i_sb,
+-							path[j].p_block, 1, 0);
+-					ext4_fc_record_regions(inode->i_sb, inode->i_ino,
+-							0, path[j].p_block, 1, 1);
++			if (IS_ERR(path))
++				return PTR_ERR(path);
++			for (j = 0; j < path->p_depth; j++) {
++				ext4_mb_mark_bb(inode->i_sb,
++						path[j].p_block, 1, 0);
++				ret = ext4_fc_record_regions(inode->i_sb,
++							     inode->i_ino, 0,
++							     path[j].p_block, 1, 1);
++				if (ret) {
++					ext4_free_ext_path(path);
++					return ret;
+ 				}
+-				ext4_free_ext_path(path);
+ 			}
++			ext4_free_ext_path(path);
+ 			ext4_mb_mark_bb(inode->i_sb, map.m_pblk, map.m_len, 0);
+-			ext4_fc_record_regions(inode->i_sb, inode->i_ino,
+-					map.m_lblk, map.m_pblk, map.m_len, 1);
++			ret = ext4_fc_record_regions(inode->i_sb, inode->i_ino,
++						     map.m_lblk, map.m_pblk, map.m_len, 1);
++			if (ret)
++				return ret;
+ 		}
+ 		cur = cur + map.m_len;
+ 	}
+diff --git a/fs/ext4/fast_commit.c b/fs/ext4/fast_commit.c
+index 398e9f2cd70b7..b7f9c4054cf9c 100644
+--- a/fs/ext4/fast_commit.c
++++ b/fs/ext4/fast_commit.c
+@@ -1588,8 +1588,11 @@ static int ext4_fc_replay_inode(struct super_block *sb,
+ 
+ 	inode = ext4_iget(sb, ino, EXT4_IGET_NORMAL);
+ 	if (!IS_ERR(inode)) {
+-		ext4_ext_clear_bb(inode);
++		ret = ext4_ext_clear_bb(inode);
+ 		iput(inode);
++		inode = NULL;
++		if (ret)
++			goto out;
+ 	}
+ 	inode = NULL;
+ 
+-- 
+2.53.0
+
