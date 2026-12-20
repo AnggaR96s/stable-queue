@@ -1,0 +1,133 @@
+From b36404455cc3860d20f7212365e5dad12fa23b39 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Sat, 19 Dec 2026 00:04:40 +0800
+Subject: sched_ext: Queue the kick_sync wait from set_next_task_scx()
+
+From: Andrea Righi <arighi@nvidia.com>
+
+commit e2859566ffbc3a9f33308255114ccf167124e048 upstream.
+
+The SCX_KICK_WAIT wait is deferred to rq->scx.kick_sync_bal_cb, which a
+final pick queues on the local rq. Under core scheduling, a pick that
+returns a task isn't final: pick_next_task() goes on to pick the SMT
+siblings, and their dispatch can release the shared rq lock with the
+callback still queued. A CPU acquiring the rq lock in that window then
+finds a pending balance callback and triggers the warning in
+rq_pin_lock().
+
+Fix this by queuing the callback from set_next_task_scx() on SNT_PICK
+and SNT_REPICK. put_prev_set_next_task() calls it once the pick is
+final, after the core-wide selection, so the rq lock can't be dropped
+with the callback queued. If the CPU ends up running idle or a higher
+class task, no SCX task runs there and there's nothing to wait for:
+kick_sync_pending stays set and the next pick of an SCX task waits
+before running it.
+
+Also, proxy exec zaps the balance callbacks and picks again when
+find_proxy_task() fails, so clear kick_sync_pending when the callback
+runs rather than when it's queued.
+
+Fixes: 415cb193bb97 ("sched_ext: Fix SCX_KICK_WAIT deadlock by deferring wait to balance callback")
+Cc: stable@vger.kernel.org # v7.0+: c72945693b90: sched: Restart fair hrtick after same-task repicks
+Cc: stable@vger.kernel.org # v7.0+
+Suggested-by: Tejun Heo <tj@kernel.org>
+Signed-off-by: Andrea Righi <arighi@nvidia.com>
+Signed-off-by: Tejun Heo <tj@kernel.org>
+[ chengyang: no change from upstream, context differs only in line offsets ]
+Signed-off-by: Cheng-Yang Chou <cheng-yang.chou@linux.dev>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ kernel/sched/ext/ext.c | 50 ++++++++++++++++++++++++------------------
+ 1 file changed, 29 insertions(+), 21 deletions(-)
+
+diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
+index 4bb8c5b48e67b..5cb9f0f92b85b 100644
+--- a/kernel/sched/ext/ext.c
++++ b/kernel/sched/ext/ext.c
+@@ -3142,10 +3142,26 @@ static void scx_start_task_running(struct rq *rq, struct task_struct *p)
+ 	p->scx.flags |= SCX_TASK_RUN_TRACKED;
+ }
+ 
++static void kick_sync_wait_bal_cb(struct rq *rq);
++
+ static void set_next_task_scx(struct rq *rq, struct task_struct *p, enum snt_e type)
+ {
+ 	bool first = type == SNT_PICK;
+ 
++	/*
++	 * Defer the kick_sync wait to a balance callback which can drop rq lock
++	 * and enable IRQs. Waiting directly in the pick path would deadlock
++	 * against CPUs sending us IPIs (e.g., TLB flushes) while we wait for
++	 * them.
++	 *
++	 * Queue it only once the pick is final, so that the rq lock can't be
++	 * released with the callback queued (e.g., by another dispatch during
++	 * a core-wide selection). If no SCX task gets picked, there's nothing
++	 * to wait for and kick_sync_pending stays set for the next SCX pick.
++	 */
++	if (unlikely(rq->scx.kick_sync_pending) && (type == SNT_PICK || type == SNT_REPICK))
++		queue_balance_callback(rq, &rq->scx.kick_sync_bal_cb, kick_sync_wait_bal_cb);
++
+ 	if (type == SNT_REPICK)
+ 		return;
+ 
+@@ -3398,17 +3414,22 @@ static void kick_sync_wait_bal_cb(struct rq *rq)
+ 	s32 cpu;
+ 
+ 	/*
+-	 * This callback is queued and normally flushed within @rq's own
+-	 * scheduling pass. However, dispatch can drop the rq lock while it sits
+-	 * queued, and lock takers in that window (the sched class change paths,
+-	 * the scx task iterator) flush pending balance callbacks on release,
+-	 * running this one on a foreign CPU whose snapshots are unrelated. The
+-	 * kicked CPUs are already on their way to advance the kick_syncs being
+-	 * waited on. Don't get in the way.
++	 * This callback is queued once the pick is final and flushed within
++	 * @rq's own scheduling pass. If a lock taker on a foreign CPU ever
++	 * flushes it, the snapshots are unrelated to that CPU. Don't get in the
++	 * way and leave the wait pending for @rq's next pick.
+ 	 */
+ 	if (unlikely(cpu_of(rq) != smp_processor_id()))
+ 		return;
+ 
++	/*
++	 * Clear only when the wait actually runs. The callback can be dropped
++	 * without running (e.g., proxy exec zaps the balance callbacks and
++	 * picks again when find_proxy_task() fails), in which case the next
++	 * pick must queue it again.
++	 */
++	rq->scx.kick_sync_pending = false;
++
+ 	ks = __this_cpu_read(scx_kick_syncs);
+ 	ksyncs = rcu_dereference_sched(ks)->syncs;
+ 
+@@ -3604,25 +3625,12 @@ do_pick_task_scx(struct rq *rq, struct rq_flags *rf, bool force_scx)
+ 	 * NULL pick from the dl_server, the core continues picking and can
+ 	 * release the rq lock (e.g., prev_balance() or another dispatch). In
+ 	 * that case, run the deferred work from irq_work, which doesn't depend
+-	 * on the current rq lock section, and leave the kick sync wait pending
+-	 * for the next pick.
++	 * on the current rq lock section.
+ 	 */
+ 	if (p != RETRY_TASK && (p || !force_scx)) {
+ 		/* under core scheduling, see dispatch_core_pick() */
+ 		if (!core_sched)
+ 			maybe_queue_balance_callback(rq);
+-
+-		/*
+-		 * Defer to a balance callback which can drop rq lock and enable
+-		 * IRQs. Waiting directly in the pick path would deadlock against
+-		 * CPUs sending us IPIs (e.g., TLB flushes) while we wait for
+-		 * them.
+-		 */
+-		if (unlikely(rq->scx.kick_sync_pending)) {
+-			rq->scx.kick_sync_pending = false;
+-			queue_balance_callback(rq, &rq->scx.kick_sync_bal_cb,
+-					       kick_sync_wait_bal_cb);
+-		}
+ 	} else if (!core_sched && (rq->scx.flags & SCX_RQ_BAL_CB_PENDING)) {
+ 		rq->scx.flags &= ~SCX_RQ_BAL_CB_PENDING;
+ 		schedule_deferred(rq);
+-- 
+2.53.0
+

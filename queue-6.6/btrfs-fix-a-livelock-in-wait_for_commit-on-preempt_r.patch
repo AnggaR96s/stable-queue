@@ -1,0 +1,131 @@
+From 715582f6fdd25d87e9450e9770b7bfee8335ca1a Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Fri, 18 Dec 2026 16:38:34 +0100
+Subject: btrfs: fix a livelock in wait_for_commit() on PREEMPT_RT
+
+From: Daniel Vacek <neelx@suse.com>
+
+commit 6b456f4640f5319f1f3223cba5faddb5970ae809 upstream.
+
+Peter reported [1] that running multiple RR tasks doing sync() on fully
+preemptible kernel may starve other/normal sync() tasks due to
+fs_info::trans_lock turned into rt_mutex.
+
+This is caused by RR tasks contending over the mutex with priority over
+other tasks, which in turn lack progress and they are no longer able to
+remove TRANS_STATE_COMPLETED transactions from the fs_info::trans_list.
+
+The offenders start looping in wait_for_commit() expecting the completed
+transactions to get off the trans_list but since they're bouncing the
+trans_lock the tasks with other/normal priority which are about to delist
+such transactions never get a chance to do so due to lower priority.
+
+A simple reproducer can be found in the mentioned email thread [1].
+
+The situation can be resolved by boosting the priority of the starved
+tasks or dropping priority of the offenders. Thought this fix prevents
+the situation from happening in the first place. We simply delist the
+transactions before changing them to completed state. That breaks the
+loop condition.
+
+[1] https://lore.kernel.org/linux-btrfs/SJ0PR17MB4288C46458DCE2C015839D0FBB9E2@SJ0PR17MB4288.namprd17.prod.outlook.com/
+
+Reported-by: Naulls, Peter <PeterNaulls@eaton.com>
+Fixes: 5fd76bf31ccfe ("btrfs: fix relocation crash due to premature return from btrfs_commit_transaction()")
+CC: stable@vger.kernel.org # 5.15+
+Tested-by: Naulls, Peter <PeterNaulls@eaton.com>
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+Signed-off-by: Daniel Vacek <neelx@suse.com>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ fs/btrfs/disk-io.c     | 18 +++++++-----------
+ fs/btrfs/transaction.c | 15 +++++----------
+ 2 files changed, 12 insertions(+), 21 deletions(-)
+
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+index a6333cf9657f0..73a2b618883e9 100644
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -4256,10 +4256,6 @@ static void warn_about_uncommitted_trans(struct btrfs_fs_info *fs_info)
+ 			   trans->transid, dirty_bytes);
+ 		btrfs_cleanup_one_transaction(trans, fs_info);
+ 
+-		if (trans == fs_info->running_transaction)
+-			fs_info->running_transaction = NULL;
+-		list_del_init(&trans->list);
+-
+ 		btrfs_put_transaction(trans);
+ 		trace_btrfs_transaction_commit(fs_info);
+ 	}
+@@ -4953,7 +4949,13 @@ void btrfs_cleanup_one_transaction(struct btrfs_transaction *cur_trans,
+ 
+ 	btrfs_free_all_qgroup_pertrans(fs_info);
+ 
+-	cur_trans->state =TRANS_STATE_COMPLETED;
++	spin_lock(&fs_info->trans_lock);
++	if (cur_trans == fs_info->running_transaction)
++		fs_info->running_transaction = NULL;
++	list_del_init(&cur_trans->list);
++	spin_unlock(&fs_info->trans_lock);
++
++	cur_trans->state = TRANS_STATE_COMPLETED;
+ 	wake_up(&cur_trans->commit_wait);
+ }
+ 
+@@ -4989,12 +4991,6 @@ static int btrfs_cleanup_transaction(struct btrfs_fs_info *fs_info)
+ 		}
+ 		btrfs_cleanup_one_transaction(t, fs_info);
+ 
+-		spin_lock(&fs_info->trans_lock);
+-		if (t == fs_info->running_transaction)
+-			fs_info->running_transaction = NULL;
+-		list_del_init(&t->list);
+-		spin_unlock(&fs_info->trans_lock);
+-
+ 		btrfs_put_transaction(t);
+ 		trace_btrfs_transaction_commit(fs_info);
+ 		spin_lock(&fs_info->trans_lock);
+diff --git a/fs/btrfs/transaction.c b/fs/btrfs/transaction.c
+index fef93a5188496..fa83e64507978 100644
+--- a/fs/btrfs/transaction.c
++++ b/fs/btrfs/transaction.c
+@@ -2075,12 +2075,7 @@ static void cleanup_transaction(struct btrfs_trans_handle *trans, int err)
+ 
+ 	spin_unlock(&fs_info->trans_lock);
+ 
+-	btrfs_cleanup_one_transaction(trans->transaction, fs_info);
+-
+-	spin_lock(&fs_info->trans_lock);
+-	if (cur_trans == fs_info->running_transaction)
+-		fs_info->running_transaction = NULL;
+-	spin_unlock(&fs_info->trans_lock);
++	btrfs_cleanup_one_transaction(cur_trans, fs_info);
+ 
+ 	if (trans->type & __TRANS_FREEZABLE)
+ 		sb_end_intwrite(fs_info->sb);
+@@ -2571,6 +2566,10 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
+ 		btrfs_clear_space_info_full(fs_info);
+ 
+ 	fs_info->last_trans_committed = cur_trans->transid;
++
++	spin_lock(&fs_info->trans_lock);
++	list_del_init(&cur_trans->list);
++	spin_unlock(&fs_info->trans_lock);
+ 	/*
+ 	 * We needn't acquire the lock here because there is no other task
+ 	 * which can change it.
+@@ -2579,10 +2578,6 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
+ 	wake_up(&cur_trans->commit_wait);
+ 	btrfs_trans_state_lockdep_release(fs_info, BTRFS_LOCKDEP_TRANS_COMPLETED);
+ 
+-	spin_lock(&fs_info->trans_lock);
+-	list_del_init(&cur_trans->list);
+-	spin_unlock(&fs_info->trans_lock);
+-
+ 	btrfs_put_transaction(cur_trans);
+ 	btrfs_put_transaction(cur_trans);
+ 
+-- 
+2.53.0
+
