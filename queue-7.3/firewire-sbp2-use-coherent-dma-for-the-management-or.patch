@@ -1,0 +1,120 @@
+From 6d691989e1f0d7bcdb44f1106f28d36ca0f8d3e7 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Fri, 18 Dec 2026 09:57:40 +0100
+Subject: firewire: sbp2: use coherent DMA for the management ORB login
+ response
+
+From: Daniel von Mitschke <hello@danielvonmitschke.com>
+
+[ Upstream commit f8e7e34610a3e32f849ff30b4781902f1cd5c529 ]
+
+On systems where DMA is not cache-coherent, logging in to an SBP-2 device
+over a PCIe FireWire controller (observed on the Raspberry Pi 5, BCM2712)
+fails: the management ORB for the login completes, but the login response
+read back by the driver is corrupted. The response carries the command
+block agent base address and the login ID, so with a bad response no
+further ORBs can be sent and the device never becomes usable.
+
+sbp2_send_management_orb() obtains the response buffer by calling
+dma_map_single() on &orb->response, a field embedded in the larger
+kmalloc()'d struct sbp2_management_orb that the CPU accesses while the
+DMA is in flight. On a non-coherent platform this is unsafe:
+&orb->response is not a cache-line exclusive buffer, so the required
+cache maintenance can corrupt the DMA'd-in response.
+
+Allocate the response buffer with dma_alloc_coherent() instead, copy it
+into orb->response once the ORB has completed, and free it. This makes
+login reliable on non-coherent platforms; on cache-coherent platforms
+the behaviour is unchanged.
+
+The function also runs for a reconnect, while I/O to the device is
+stalled, so memory reclaim must not issue I/O from it. The ORB was
+therefore allocated with GFP_NOIO. On arm64 with non-coherent DMA,
+dma_alloc_coherent() remaps the buffer with vmap(), which allocates
+internally with GFP_KERNEL regardless of the caller's flags. Enter a
+memalloc_noio_save() scope for the whole function instead, which also
+covers such nested allocations, and allocate both the ORB and the
+response buffer with GFP_KERNEL inside it.
+
+Signed-off-by: Daniel von Mitschke <hello@danielvonmitschke.com>
+Fixes: 9ba136d0fe5a ("firewire: Add SBP-2 protocol driver for storage devices.")
+Link: https://patch.msgid.link/20261218085740.86012-1-hello@danielvonmitschke.com
+Signed-off-by: Takashi Sakamoto <o-takashi@sakamocchi.jp>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/firewire/sbp2.c | 34 +++++++++++++++++++++++-----------
+ 1 file changed, 23 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/firewire/sbp2.c b/drivers/firewire/sbp2.c
+index 31ee94ecb892b..7a55cf047cc17 100644
+--- a/drivers/firewire/sbp2.c
++++ b/drivers/firewire/sbp2.c
+@@ -31,6 +31,7 @@
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+ #include <linux/scatterlist.h>
++#include <linux/sched/mm.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+@@ -551,22 +552,30 @@ static int sbp2_send_management_orb(struct sbp2_logical_unit *lu, int node_id,
+ {
+ 	struct fw_device *device = target_parent_device(lu->tgt);
+ 	struct sbp2_management_orb *orb;
+-	unsigned int timeout;
++	unsigned int timeout, noio_flags;
++	__be32 *response_buf;
+ 	int retval = -ENOMEM;
+ 
+ 	if (function == SBP2_LOGOUT_REQUEST && fw_device_is_shutdown(device))
+ 		return 0;
+ 
+-	orb = kzalloc_obj(*orb, GFP_NOIO);
++	/*
++	 * A reconnect runs while I/O to the device is stalled, so memory
++	 * reclaim must not issue I/O here. A scope also covers allocations
++	 * nested in dma_alloc_coherent().
++	 */
++	noio_flags = memalloc_noio_save();
++
++	orb = kzalloc_obj(*orb, GFP_KERNEL);
+ 	if (orb == NULL)
+-		return -ENOMEM;
++		goto fail_alloc_orb;
+ 
+ 	kref_init(&orb->base.kref);
+-	orb->response_bus =
+-		dma_map_single(device->card->device, &orb->response,
+-			       sizeof(orb->response), DMA_FROM_DEVICE);
+-	if (dma_mapping_error(device->card->device, orb->response_bus))
+-		goto fail_mapping_response;
++	response_buf = dma_alloc_coherent(device->card->device,
++					  sizeof(orb->response),
++					  &orb->response_bus, GFP_KERNEL);
++	if (!response_buf)
++		goto fail_alloc_response;
+ 
+ 	orb->request.response.high = 0;
+ 	orb->request.response.low  = cpu_to_be32(orb->response_bus);
+@@ -633,12 +642,15 @@ static int sbp2_send_management_orb(struct sbp2_logical_unit *lu, int node_id,
+ 	dma_unmap_single(device->card->device, orb->base.request_bus,
+ 			 sizeof(orb->request), DMA_TO_DEVICE);
+  fail_mapping_request:
+-	dma_unmap_single(device->card->device, orb->response_bus,
+-			 sizeof(orb->response), DMA_FROM_DEVICE);
+- fail_mapping_response:
++	memcpy(orb->response, response_buf, sizeof(orb->response));
++	dma_free_coherent(device->card->device, sizeof(orb->response),
++			  response_buf, orb->response_bus);
++ fail_alloc_response:
+ 	if (response)
+ 		memcpy(response, orb->response, sizeof(orb->response));
+ 	kref_put(&orb->base.kref, free_orb);
++ fail_alloc_orb:
++	memalloc_noio_restore(noio_flags);
+ 
+ 	return retval;
+ }
+-- 
+2.53.0
+

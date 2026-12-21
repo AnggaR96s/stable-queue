@@ -1,0 +1,135 @@
+From f77e64c1c3329319b02987930329f9262faa8555 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Mon, 26 Oct 2026 19:53:27 -0400
+Subject: virtio_balloon: submit reported pages as individual buffers
+
+From: Michael S. Tsirkin <mst@redhat.com>
+
+[ Upstream commit 94200c6ec30b190fe6b0867a93a3fe5b56b7f33a ]
+
+The virtio_balloon driver reports a scatter-gather list of free pages
+to the VMM so it may discard unused pages.
+
+For an arm64 kernel with 64 KiB pages, the default reporting and
+allocation orders allow entries ranging from 2 MiB to 512 MiB. If the
+report contains a sufficient number of large entries, we will end up
+with a descriptor chain that represents over 4 GiB of memory. This
+violates virtio spec, which says:
+	Drivers MUST NOT add a descriptor chain longer than $2^{32}$ bytes in total;
+
+Specifically, submitting $2^{32}$ or more breaks Rust-VMM.
+
+Submit each reported page as a separate virtqueue buffer instead of one
+buffer with an sg list of all pages.  This also avoids indirect
+descriptor allocation (kmalloc in the reporting path).
+
+To avoid multiple buffers causing interrupt storms, keep callbacks
+disabled while we wait for an event.
+
+TODO: as an alternative, keep using virtqueue_enable_cb_delayed
+but add buffers after there's space in the ring.
+
+Note: if the virtqueue is broken, wait_event on
+virtqueue_get_buf hangs.  This is a pre-existing issue:
+the old single-buffer code had the same hang.
+Besides, no one removed virtio balloon with surprise removal
+(which would trigger broken) anyway, no point.
+
+Reported-by: Ruben Hakobyan <hruben@meta.com>
+Tested-by: Ruben Hakobyan <hruben@meta.com>
+Fixes: b0c504f15471 ("virtio-balloon: add support for providing free page reports to host")
+Cc: Alexander Duyck <alexander.h.duyck@linux.intel.com>
+Signed-off-by: Michael S. Tsirkin <mst@redhat.com>
+Message-ID: <02257263433b001cd0a55a52486857df81dd4246.1793057483.git.mst@redhat.com>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/virtio/virtio_balloon.c | 59 +++++++++++++++++++++++++--------
+ 1 file changed, 45 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/virtio/virtio_balloon.c b/drivers/virtio/virtio_balloon.c
+index b30a0ca262926..eb84ed9d93cb5 100644
+--- a/drivers/virtio/virtio_balloon.c
++++ b/drivers/virtio/virtio_balloon.c
+@@ -205,25 +205,53 @@ static int virtballoon_free_page_report(struct page_reporting_dev_info *pr_dev_i
+ 	struct virtio_balloon *vb =
+ 		container_of(pr_dev_info, struct virtio_balloon, pr_dev_info);
+ 	struct virtqueue *vq = vb->reporting_vq;
+-	unsigned int unused, err;
++	unsigned int i, err = 0;
+ 
+ 	/* We should always be able to add these buffers to an empty queue. */
+-	err = virtqueue_add_inbuf(vq, sg, nents, vb, GFP_NOWAIT);
++	for (i = 0; i < nents; i++) {
++		struct scatterlist one;
+ 
+-	/*
+-	 * In the extremely unlikely case that something has occurred and we
+-	 * are able to trigger an error we will simply display a warning
+-	 * and exit without actually processing the pages.
+-	 */
+-	if (WARN_ON_ONCE(err))
+-		return err;
++		sg_init_table(&one, 1);
++		sg_set_page(&one, sg_page(&sg[i]), sg[i].length,
++			    sg[i].offset);
++		err = virtqueue_add_inbuf(vq, &one, 1, &sg[i], GFP_NOWAIT);
+ 
+-	virtqueue_kick(vq);
++		/*
++		 * In the extremely unlikely case that something has occurred
++		 * and we are able to trigger an error we will simply display
++		 * a warning and exit without actually processing the pages.
++		 */
++		if (WARN_ON_ONCE(err)) {
++			nents = i;
++			break;
++		}
++	}
+ 
+-	/* When host has read buffer, this completes via balloon_ack */
+-	wait_event(vb->acked, virtqueue_get_buf(vq, &unused));
++	if (nents) {
++		unsigned int unused;
+ 
+-	return 0;
++		virtqueue_kick(vq);
++
++		/* When host has read buffer, this completes via balloon_ack. */
++		i = 0;
++		wait_event(vb->acked, ({
++			for (;;) {
++				virtqueue_disable_cb(vq);
++				while (virtqueue_get_buf(vq, &unused))
++					i++;
++
++				/* Stop waiting if device used all that we added. */
++				if (i >= nents)
++					break;
++
++				if (virtqueue_enable_cb_delayed_max(vq))
++					break;
++			}
++			i >= nents;
++		}));
++	}
++
++	return err;
+ }
+ 
+ static void set_page_pfns(struct virtio_balloon *vb,
+@@ -655,8 +683,11 @@ static int init_vqs(struct virtio_balloon *vb)
+ 	if (virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_FREE_PAGE_HINT))
+ 		vb->free_page_vq = vqs[VIRTIO_BALLOON_VQ_FREE_PAGE];
+ 
+-	if (virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_REPORTING))
++	if (virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_REPORTING)) {
+ 		vb->reporting_vq = vqs[VIRTIO_BALLOON_VQ_REPORTING];
++		/* We re-enable callbacks after add, when we want them. */
++		virtqueue_disable_cb(vb->reporting_vq);
++	}
+ 
+ 	return 0;
+ }
+-- 
+2.53.0
+
