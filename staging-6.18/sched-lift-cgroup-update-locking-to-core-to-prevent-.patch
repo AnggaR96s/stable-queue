@@ -1,0 +1,261 @@
+From dbf4078e8c4470bf5e32c5ff999a723d31e5e22b Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Tue, 10 Nov 2026 15:18:57 +0000
+Subject: sched: Lift cgroup update locking to core to prevent CFS/SCX
+ divergence
+
+From: Michal Blaszczyk <michalblk@google.com>
+
+[ Upstream commit 342fe98c34311969950fa58a840fd0b95a16c9dd ]
+
+Concurrent writes to cgroup control files (such as cpu.shares or
+cpu.weight) can lead to state divergence between CFS and SCX.
+
+For instance, in cpu_shares_write_u64(), the CFS update is serialized
+by shares_mutex (internal to fair.c), but this lock is dropped before
+scx_group_set_weight() is called. The latter only acquires a read
+semaphore (scx_cgroup_ops_rwsem), allowing multiple threads to evaluate
+and act on the sched_ext update concurrently.
+
+This serialization gap allows concurrent writes to interleave.
+As a result, the recorded state in CFS, the SCX internal bookkeeping
+(e.g., tg->scx.weight), and the BPF scheduler itself can end up operating
+on completely distinct parameters (pairwise distinct values).
+
+Similar races are present in tg_set_bandwidth(), cpu_idle_write_s64(),
+cpu_weight_write_u64(), and cpu_weight_nice_write_s64().
+
+Fix this by moving the CFS locking up into the core layer in
+`kernel/sched/core.c`. By acquiring these locks directly in the core
+write handlers, both the CFS and SCX callbacks are executed atomically
+under the same lock.
+
+Fixes: 819513666966 ("sched_ext: Add cgroup support")
+Signed-off-by: Michal Blaszczyk <michalblk@google.com>
+Signed-off-by: Peter Zijlstra (Intel) <peterz@infradead.org>
+Reviewed-by: Andrea Righi <arighi@nvidia.com>
+Acked-by: Tejun Heo <tj@kernel.org>
+Link: https://patch.msgid.link/20261110151857.1864222-1-michalblk@google.com
+[ sashal: Removed explicit shares_mutex lock and unlock calls instead of a scoped guard in sched_group_set_idle(). ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ kernel/sched/autogroup.c |  3 ++-
+ kernel/sched/core.c      | 35 +++++++++++++++++++++++------------
+ kernel/sched/fair.c      | 19 +++++++------------
+ kernel/sched/sched.h     |  9 +++++++--
+ 4 files changed, 39 insertions(+), 27 deletions(-)
+
+diff --git a/kernel/sched/autogroup.c b/kernel/sched/autogroup.c
+index cdea931aae306..05d9376eb73c0 100644
+--- a/kernel/sched/autogroup.c
++++ b/kernel/sched/autogroup.c
+@@ -258,7 +258,8 @@ int proc_sched_autogroup_set_nice(struct task_struct *p, int nice)
+ 	shares = scale_load(sched_prio_to_weight[idx]);
+ 
+ 	down_write(&ag->lock);
+-	err = sched_group_set_shares(ag->tg, shares);
++	scoped_guard (mutex, &cpu_weight_mutex)
++		err = sched_group_set_shares_locked(ag->tg, shares);
+ 	if (!err)
+ 		ag->nice = nice;
+ 	up_write(&ag->lock);
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 531c8a87446b4..86635d54bb84f 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -9530,6 +9530,8 @@ static int cpu_uclamp_max_show(struct seq_file *sf, void *v)
+ }
+ #endif /* CONFIG_UCLAMP_TASK_GROUP */
+ 
++DEFINE_MUTEX(cpu_weight_mutex);
++
+ #ifdef CONFIG_GROUP_SCHED_WEIGHT
+ static unsigned long tg_weight(struct task_group *tg)
+ {
+@@ -9547,7 +9549,10 @@ static int cpu_shares_write_u64(struct cgroup_subsys_state *css,
+ 
+ 	if (shareval > scale_load_down(ULONG_MAX))
+ 		shareval = MAX_SHARES;
+-	ret = sched_group_set_shares(css_tg(css), scale_load(shareval));
++
++	guard(mutex)(&cpu_weight_mutex);
++
++	ret = sched_group_set_shares_locked(css_tg(css), scale_load(shareval));
+ 	if (!ret)
+ 		scx_group_set_weight(css_tg(css),
+ 				     sched_weight_to_cgroup(shareval));
+@@ -9562,8 +9567,6 @@ static u64 cpu_shares_read_u64(struct cgroup_subsys_state *css,
+ #endif /* CONFIG_GROUP_SCHED_WEIGHT */
+ 
+ #ifdef CONFIG_CFS_BANDWIDTH
+-static DEFINE_MUTEX(cfs_constraints_mutex);
+-
+ static int __cfs_schedulable(struct task_group *tg, u64 period, u64 runtime);
+ 
+ static int tg_set_cfs_bandwidth(struct task_group *tg,
+@@ -9582,13 +9585,6 @@ static int tg_set_cfs_bandwidth(struct task_group *tg,
+ 
+ 	burst = (u64)burst_us * NSEC_PER_USEC;
+ 
+-	/*
+-	 * Prevent race between setting of cfs_rq->runtime_enabled and
+-	 * unthrottle_offline_cfs_rqs().
+-	 */
+-	guard(cpus_read_lock)();
+-	guard(mutex)(&cfs_constraints_mutex);
+-
+ 	ret = __cfs_schedulable(tg, period, quota);
+ 	if (ret)
+ 		return ret;
+@@ -9837,6 +9833,8 @@ static u64 cpu_period_read_u64(struct cgroup_subsys_state *css,
+ 	return period_us;
+ }
+ 
++static DEFINE_MUTEX(cpu_max_mutex);
++
+ static int tg_set_bandwidth(struct task_group *tg,
+ 			    u64 period_us, u64 quota_us, u64 burst_us)
+ {
+@@ -9879,6 +9877,13 @@ static int tg_set_bandwidth(struct task_group *tg,
+ 					burst_us + quota_us > max_bw_runtime_us))
+ 		return -EINVAL;
+ 
++	/*
++	 * Prevent race between setting of cfs_rq->runtime_enabled and
++	 * unthrottle_offline_cfs_rqs().
++	 */
++	guard(cpus_read_lock)();
++	guard(mutex)(&cpu_max_mutex);
++
+ #ifdef CONFIG_CFS_BANDWIDTH
+ 	ret = tg_set_cfs_bandwidth(tg, period_us, quota_us, burst_us);
+ #endif /* CONFIG_CFS_BANDWIDTH */
+@@ -9977,6 +9982,8 @@ static int cpu_idle_write_s64(struct cgroup_subsys_state *css,
+ {
+ 	int ret;
+ 
++	guard(mutex)(&cpu_weight_mutex);
++
+ 	ret = sched_group_set_idle(css_tg(css), idle);
+ 	if (!ret)
+ 		scx_group_set_idle(css_tg(css), idle);
+@@ -10153,7 +10160,9 @@ static int cpu_weight_write_u64(struct cgroup_subsys_state *css,
+ 
+ 	weight = sched_weight_from_cgroup(cgrp_weight);
+ 
+-	ret = sched_group_set_shares(css_tg(css), scale_load(weight));
++	guard(mutex)(&cpu_weight_mutex);
++
++	ret = sched_group_set_shares_locked(css_tg(css), scale_load(weight));
+ 	if (!ret)
+ 		scx_group_set_weight(css_tg(css), cgrp_weight);
+ 	return ret;
+@@ -10190,7 +10199,9 @@ static int cpu_weight_nice_write_s64(struct cgroup_subsys_state *css,
+ 	idx = array_index_nospec(idx, 40);
+ 	weight = sched_prio_to_weight[idx];
+ 
+-	ret = sched_group_set_shares(css_tg(css), scale_load(weight));
++	guard(mutex)(&cpu_weight_mutex);
++
++	ret = sched_group_set_shares_locked(css_tg(css), scale_load(weight));
+ 	if (!ret)
+ 		scx_group_set_weight(css_tg(css),
+ 				     sched_weight_to_cgroup(weight));
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 4052ed6e1330c..b7450a8f8a6ee 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -13969,13 +13969,11 @@ void init_tg_cfs_entry(struct task_group *tg, struct cfs_rq *cfs_rq,
+ 	se->parent = parent;
+ }
+ 
+-static DEFINE_MUTEX(shares_mutex);
+-
+ static int __sched_group_set_shares(struct task_group *tg, unsigned long shares)
+ {
+ 	int i;
+ 
+-	lockdep_assert_held(&shares_mutex);
++	lockdep_assert_held(&cpu_weight_mutex);
+ 
+ 	/*
+ 	 * We can't change the weight of the root cgroup.
+@@ -14007,16 +14005,16 @@ static int __sched_group_set_shares(struct task_group *tg, unsigned long shares)
+ 	return 0;
+ }
+ 
+-int sched_group_set_shares(struct task_group *tg, unsigned long shares)
++int sched_group_set_shares_locked(struct task_group *tg, unsigned long shares)
+ {
+ 	int ret;
+ 
+-	mutex_lock(&shares_mutex);
++	lockdep_assert_held(&cpu_weight_mutex);
++
+ 	if (tg_is_idle(tg))
+ 		ret = -EINVAL;
+ 	else
+ 		ret = __sched_group_set_shares(tg, shares);
+-	mutex_unlock(&shares_mutex);
+ 
+ 	return ret;
+ }
+@@ -14025,18 +14023,16 @@ int sched_group_set_idle(struct task_group *tg, long idle)
+ {
+ 	int i;
+ 
++	lockdep_assert_held(&cpu_weight_mutex);
++
+ 	if (tg == &root_task_group)
+ 		return -EINVAL;
+ 
+ 	if (idle < 0 || idle > 1)
+ 		return -EINVAL;
+ 
+-	mutex_lock(&shares_mutex);
+-
+-	if (tg->idle == idle) {
+-		mutex_unlock(&shares_mutex);
++	if (tg->idle == idle)
+ 		return 0;
+-	}
+ 
+ 	tg->idle = idle;
+ 
+@@ -14082,7 +14078,6 @@ int sched_group_set_idle(struct task_group *tg, long idle)
+ 	else
+ 		__sched_group_set_shares(tg, NICE_0_LOAD);
+ 
+-	mutex_unlock(&shares_mutex);
+ 	return 0;
+ }
+ 
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index ef66e31880740..abc66c2a8e378 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -603,14 +603,19 @@ extern void sched_release_group(struct task_group *tg);
+ extern void sched_move_task(struct task_struct *tsk, bool for_autogroup);
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+-extern int sched_group_set_shares(struct task_group *tg, unsigned long shares);
++extern struct mutex cpu_weight_mutex;
++
++extern int sched_group_set_shares_locked(struct task_group *tg, unsigned long shares);
+ 
+ extern int sched_group_set_idle(struct task_group *tg, long idle);
+ 
+ extern void set_task_rq_fair(struct sched_entity *se,
+ 			     struct cfs_rq *prev, struct cfs_rq *next);
+ #else /* !CONFIG_FAIR_GROUP_SCHED: */
+-static inline int sched_group_set_shares(struct task_group *tg, unsigned long shares) { return 0; }
++static inline int sched_group_set_shares_locked(struct task_group *tg, unsigned long shares)
++{
++	return 0;
++}
+ static inline int sched_group_set_idle(struct task_group *tg, long idle) { return 0; }
+ #endif /* !CONFIG_FAIR_GROUP_SCHED */
+ 
+-- 
+2.53.0
+

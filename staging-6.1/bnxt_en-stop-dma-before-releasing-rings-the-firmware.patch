@@ -1,0 +1,170 @@
+From f3001c066a342148c753324c3741bbf77abcad4f Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Wed, 2 Dec 2026 10:56:24 -0800
+Subject: bnxt_en: stop DMA before releasing rings the firmware did not free
+
+From: Joe Damato <joe@dama.to>
+
+[ Upstream commit a21be382802e7307eb74384253223caf3f098cbd ]
+
+When HWRM_RING_FREE is not answered, bnxt_hwrm_ring_free() clears
+fw_ring_id and __bnxt_close_nic() goes on to call bnxt_free_mem(), which
+unmaps the ring memory and the RX buffers that the FW may still be
+using.
+
+This is reachable in production. On a BCM57504 the first sign is the TX
+watchdog; the close that follows times out a subset of its RING_FREEs and
+the driver releases those rings anyway:
+
+  05:30:12  NETDEV WATCHDOG: transmit queue 0 timed out 6073 ms
+  05:30:12  Resp cmpl intr err msg: 0x51                  x20
+  05:30:12  hwrm_ring_free type 1 failed                  x12
+  05:30:12  hwrm_ring_free type 2 failed                  x8
+  05:30:12  AMD-Vi: IO_PAGE_FAULT  x3
+
+Count the TX, RX and AGG rings whose RING_FREE got no response and
+report that to the caller, which stops DMA before the ring memory is
+released. This is skipped during a firmware reset or after a fatal
+firmware error, where the reset path already handles the device.
+
+The device stays unusable until the driver is rebound.
+
+Fixes: 74608fc98d28 ("bnxt_en: Ring free response from close path should use completion ring")
+Signed-off-by: Joe Damato <joe@dama.to>
+Link: https://patch.msgid.link/20261202185628.847699-4-joe@dama.to
+Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+[ sashal: Used the existing ring-free loops because the separate upstream helpers were missing. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/net/ethernet/broadcom/bnxt/bnxt.c | 63 +++++++++++++++++------
+ 1 file changed, 48 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/net/ethernet/broadcom/bnxt/bnxt.c b/drivers/net/ethernet/broadcom/bnxt/bnxt.c
+index ccb6c88703d97..3cd81aa2b8f11 100644
+--- a/drivers/net/ethernet/broadcom/bnxt/bnxt.c
++++ b/drivers/net/ethernet/broadcom/bnxt/bnxt.c
+@@ -6138,19 +6138,25 @@ static int hwrm_ring_free_send_msg(struct bnxt *bp,
+ 	if (rc || error_code) {
+ 		netdev_err(bp->dev, "hwrm_ring_free type %d failed. rc:%x err:%x\n",
+ 			   ring_type, rc, error_code);
++		if (rc)
++			return rc;
+ 		return -EIO;
+ 	}
+ 	return 0;
+ }
+ 
+-static void bnxt_hwrm_ring_free(struct bnxt *bp, bool close_path)
++static int bnxt_hwrm_ring_free(struct bnxt *bp, bool close_path)
+ {
++	int stuck = 0;
+ 	u32 type;
+-	int i;
++	int i, rc;
+ 
+ 	if (!bp->bnapi)
+-		return;
++		return 0;
+ 
++	/* -EBUSY means the firmware never answered, so it may still own
++	 * the ring.
++	 */
+ 	for (i = 0; i < bp->tx_nr_rings; i++) {
+ 		struct bnxt_tx_ring_info *txr = &bp->tx_ring[i];
+ 		struct bnxt_ring_struct *ring = &txr->tx_ring_struct;
+@@ -6158,10 +6164,12 @@ static void bnxt_hwrm_ring_free(struct bnxt *bp, bool close_path)
+ 		if (ring->fw_ring_id != INVALID_HW_RING_ID) {
+ 			u32 cmpl_ring_id = bnxt_cp_ring_for_tx(bp, txr);
+ 
+-			hwrm_ring_free_send_msg(bp, ring,
+-						RING_FREE_REQ_RING_TYPE_TX,
+-						close_path ? cmpl_ring_id :
+-						INVALID_HW_RING_ID);
++			rc = hwrm_ring_free_send_msg(bp, ring,
++						     RING_FREE_REQ_RING_TYPE_TX,
++						     close_path ? cmpl_ring_id :
++						     INVALID_HW_RING_ID);
++			if (rc == -EBUSY)
++				stuck++;
+ 			ring->fw_ring_id = INVALID_HW_RING_ID;
+ 		}
+ 	}
+@@ -6174,10 +6182,12 @@ static void bnxt_hwrm_ring_free(struct bnxt *bp, bool close_path)
+ 		if (ring->fw_ring_id != INVALID_HW_RING_ID) {
+ 			u32 cmpl_ring_id = bnxt_cp_ring_for_rx(bp, rxr);
+ 
+-			hwrm_ring_free_send_msg(bp, ring,
+-						RING_FREE_REQ_RING_TYPE_RX,
+-						close_path ? cmpl_ring_id :
+-						INVALID_HW_RING_ID);
++			rc = hwrm_ring_free_send_msg(bp, ring,
++						     RING_FREE_REQ_RING_TYPE_RX,
++						     close_path ? cmpl_ring_id :
++						     INVALID_HW_RING_ID);
++			if (rc == -EBUSY)
++				stuck++;
+ 			ring->fw_ring_id = INVALID_HW_RING_ID;
+ 			bp->grp_info[grp_idx].rx_fw_ring_id =
+ 				INVALID_HW_RING_ID;
+@@ -6196,9 +6206,11 @@ static void bnxt_hwrm_ring_free(struct bnxt *bp, bool close_path)
+ 		if (ring->fw_ring_id != INVALID_HW_RING_ID) {
+ 			u32 cmpl_ring_id = bnxt_cp_ring_for_rx(bp, rxr);
+ 
+-			hwrm_ring_free_send_msg(bp, ring, type,
+-						close_path ? cmpl_ring_id :
+-						INVALID_HW_RING_ID);
++			rc = hwrm_ring_free_send_msg(bp, ring, type,
++						     close_path ? cmpl_ring_id :
++						     INVALID_HW_RING_ID);
++			if (rc == -EBUSY)
++				stuck++;
+ 			ring->fw_ring_id = INVALID_HW_RING_ID;
+ 			bp->grp_info[grp_idx].agg_fw_ring_id =
+ 				INVALID_HW_RING_ID;
+@@ -6242,6 +6254,12 @@ static void bnxt_hwrm_ring_free(struct bnxt *bp, bool close_path)
+ 			bp->grp_info[i].cp_fw_ring_id = INVALID_HW_RING_ID;
+ 		}
+ 	}
++
++	if (!stuck)
++		return 0;
++
++	netdev_err(bp->dev, "Firmware did not free %d ring(s)\n", stuck);
++	return -EIO;
+ }
+ 
+ static int bnxt_trim_rings(struct bnxt *bp, int *rx, int *tx, int max,
+@@ -8657,13 +8675,28 @@ static void bnxt_clear_vnic(struct bnxt *bp)
+ static void bnxt_hwrm_resource_free(struct bnxt *bp, bool close_path,
+ 				    bool irq_re_init)
+ {
++	int rc;
++
+ 	bnxt_clear_vnic(bp);
+-	bnxt_hwrm_ring_free(bp, close_path);
++	rc = bnxt_hwrm_ring_free(bp, close_path);
+ 	bnxt_hwrm_ring_grp_free(bp);
+ 	if (irq_re_init) {
+ 		bnxt_hwrm_stat_ctx_free(bp);
+ 		bnxt_hwrm_free_tunnel_ports(bp);
+ 	}
++	if (!rc)
++		return;
++
++	/* A firmware reset resets the device, and the fatal error path
++	 * already disables it.
++	 */
++	if (test_bit(BNXT_STATE_IN_FW_RESET, &bp->state) ||
++	    test_bit(BNXT_STATE_FW_FATAL_COND, &bp->state))
++		return;
++
++	netdev_err(bp->dev,
++		   "Disabling DMA before releasing ring memory, the driver must be rebound to recover\n");
++	pci_clear_master(bp->pdev);
+ }
+ 
+ static int bnxt_hwrm_set_br_mode(struct bnxt *bp, u16 br_mode)
+-- 
+2.53.0
+

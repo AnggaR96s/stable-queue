@@ -1,0 +1,145 @@
+From b4b63e6dd499b0ebe90fa4865b81540adbe9f077 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Thu, 22 Oct 2026 21:06:49 +0000
+Subject: RDMA/irdma: Fix FRWR logic for PAGE_SIZE > 4K
+
+From: Jacob Moroni <jmoroni@google.com>
+
+[ Upstream commit d706625c62b45135ffd6f40b669081c4896dde6f ]
+
+The HW only supports 1G, 2M, and 4K page sizes, but some ULPs
+pass PAGE_SIZE to ib_map_mr_sg(), and PAGE_SIZE can be some
+multiple of 4K (64K arm kernels, etc.). The HW can still support
+these scenarios, but we must force it to use 4K pages. The
+max_fast_reg_page_list_len and page_cnt during MR allocation
+must also be scaled to accommodate for the additional PBLEs
+that will be used when ib_sg_to_pages() ends up producing
+more pages than what would have otherwise been required with
+the original page size. It is worth noting that this change
+avoids this over-allocation/cracking in the off chance that
+a 1G or 2M PAGE_SIZE is ever used; it's only applicable when
+PAGE_SIZE is some power of 2 multiple of 4K that is not
+currently supported by HW.
+
+This was discovered by encountering SMMU faults when running
+kernel NFS/RDMA on a 64K kernel, which was due to the page
+list holding PAGE_SIZE entries while the WQE was indicating
+4K, so HW was translating every access after the first 4K
+incorrectly.
+
+Fixes: b48c24c2d710 ("RDMA/irdma: Implement device supported verb APIs")
+Tested-by: Leah Li <leahlijuan@google.com>
+Signed-off-by: Jacob Moroni <jmoroni@google.com>
+Link: https://patch.msgid.link/20261022210650.1182000-2-jmoroni@google.com
+Acked-by: Tatyana Nikolova <tatyana.e.nikolova@intel.com>
+Signed-off-by: Leon Romanovsky <leon@kernel.org>
+[ sashal: Inlined the irdma_fmr_pages_per_page() calculation at both call sites. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/infiniband/hw/irdma/ctrl.c  |  4 +++-
+ drivers/infiniband/hw/irdma/defs.h  |  1 +
+ drivers/infiniband/hw/irdma/verbs.c | 24 ++++++++++++++++++++++--
+ 3 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/infiniband/hw/irdma/ctrl.c b/drivers/infiniband/hw/irdma/ctrl.c
+index 01217b9171807..09c2b0b853c27 100644
+--- a/drivers/infiniband/hw/irdma/ctrl.c
++++ b/drivers/infiniband/hw/irdma/ctrl.c
+@@ -1302,8 +1302,10 @@ int irdma_sc_mr_fast_register(struct irdma_sc_qp *qp,
+ 		page_size = IRDMA_PAGE_SIZE_1G;
+ 	else if (info->page_size == 0x200000)
+ 		page_size = IRDMA_PAGE_SIZE_2M;
+-	else
++	else if (info->page_size == 0x1000)
+ 		page_size = IRDMA_PAGE_SIZE_4K;
++	else
++		return -EINVAL;
+ 
+ 	sq_info.wr_id = info->wr_id;
+ 	sq_info.signaled = info->signaled;
+diff --git a/drivers/infiniband/hw/irdma/defs.h b/drivers/infiniband/hw/irdma/defs.h
+index 9052e8932dc18..a36dd5b93261a 100644
+--- a/drivers/infiniband/hw/irdma/defs.h
++++ b/drivers/infiniband/hw/irdma/defs.h
+@@ -134,6 +134,7 @@ enum irdma_protocol_used {
+ 
+ #define IRDMA_HW_PAGE_SIZE	4096
+ #define IRDMA_HW_PAGE_SHIFT	12
++#define IRDMA_HW_PAGES_PER_PAGE	(PAGE_SIZE >> IRDMA_HW_PAGE_SHIFT)
+ #define IRDMA_CQE_QTYPE_RQ	0
+ #define IRDMA_CQE_QTYPE_SQ	1
+ 
+diff --git a/drivers/infiniband/hw/irdma/verbs.c b/drivers/infiniband/hw/irdma/verbs.c
+index 2b28317824b7a..2b4e24d5b22d1 100644
+--- a/drivers/infiniband/hw/irdma/verbs.c
++++ b/drivers/infiniband/hw/irdma/verbs.c
+@@ -16,6 +16,8 @@ static int irdma_query_device(struct ib_device *ibdev,
+ 	struct irdma_pci_f *rf = iwdev->rf;
+ 	struct pci_dev *pcidev = iwdev->rf->pcidev;
+ 	struct irdma_hw_attrs *hw_attrs = &rf->sc_dev.hw_attrs;
++	u32 pages_per_page = (PAGE_SIZE & hw_attrs->page_size_cap) ?
++			     1 : IRDMA_HW_PAGES_PER_PAGE;
+ 
+ 	if (udata->inlen || udata->outlen)
+ 		return -EINVAL;
+@@ -55,7 +57,8 @@ static int irdma_query_device(struct ib_device *ibdev,
+ 	props->max_mcast_grp = rf->max_mcg;
+ 	props->max_mcast_qp_attach = IRDMA_MAX_MGS_PER_CTX;
+ 	props->max_total_mcast_qp_attach = rf->max_qp * IRDMA_MAX_MGS_PER_CTX;
+-	props->max_fast_reg_page_list_len = IRDMA_MAX_PAGES_PER_FMR;
++	props->max_fast_reg_page_list_len =
++		IRDMA_MAX_PAGES_PER_FMR / pages_per_page;
+ #define HCA_CLOCK_TIMESTAMP_MASK 0x1ffff
+ 	if (hw_attrs->uk_attrs.hw_rev >= IRDMA_GEN_2)
+ 		props->timestamp_mask = HCA_CLOCK_TIMESTAMP_MASK;
+@@ -2691,12 +2694,17 @@ static struct ib_mr *irdma_alloc_mr(struct ib_pd *pd, enum ib_mr_type mr_type,
+ 				    u32 max_num_sg)
+ {
+ 	struct irdma_device *iwdev = to_iwdev(pd->device);
++	u32 pages_per_page = (PAGE_SIZE & iwdev->rf->sc_dev.hw_attrs.page_size_cap) ?
++			     1 : IRDMA_HW_PAGES_PER_PAGE;
+ 	struct irdma_pble_alloc *palloc;
+ 	struct irdma_pbl *iwpbl;
+ 	struct irdma_mr *iwmr;
+ 	u32 stag;
+ 	int err_code;
+ 
++	if (max_num_sg > IRDMA_MAX_PAGES_PER_FMR / pages_per_page)
++		return ERR_PTR(-EINVAL);
++
+ 	iwmr = kzalloc(sizeof(*iwmr), GFP_KERNEL);
+ 	if (!iwmr)
+ 		return ERR_PTR(-ENOMEM);
+@@ -2716,7 +2724,12 @@ static struct ib_mr *irdma_alloc_mr(struct ib_pd *pd, enum ib_mr_type mr_type,
+ 	iwpbl->iwmr = iwmr;
+ 	iwmr->type = IRDMA_MEMREG_TYPE_MEM;
+ 	palloc = &iwpbl->pble_alloc;
+-	iwmr->page_cnt = max_num_sg;
++	/* Some ULPs pass PAGE_SIZE to ib_map_mr_sg() but PAGE_SIZE can be some
++	 * multiple of 4K that the HW does not natively support. We can work
++	 * around this by cracking the larger page into multiple 4K pages, but
++	 * page_cnt needs to be scaled.
++	 */
++	iwmr->page_cnt = max_num_sg * pages_per_page;
+ 	/* Use system PAGE_SIZE as the sg page sizes are unknown at this point */
+ 	iwmr->len = max_num_sg * PAGE_SIZE;
+ 	err_code = irdma_get_pble(iwdev->rf->pble_rsrc, palloc, iwmr->page_cnt,
+@@ -2780,8 +2793,15 @@ static int irdma_set_page(struct ib_mr *ibmr, u64 addr)
+ static int irdma_map_mr_sg(struct ib_mr *ibmr, struct scatterlist *sg,
+ 			   int sg_nents, unsigned int *sg_offset)
+ {
++	struct irdma_device *iwdev = to_iwdev(ibmr->device);
+ 	struct irdma_mr *iwmr = to_iwmr(ibmr);
+ 
++	/* HW only supports 4K, 2M and 1G pages, but some ULPs pass PAGE_SIZE
++	 * which can be some multiple of 4K that we do not support, so force 4K.
++	 */
++	if (!(ibmr->page_size & iwdev->rf->sc_dev.hw_attrs.page_size_cap))
++		ibmr->page_size = SZ_4K;
++
+ 	iwmr->npages = 0;
+ 
+ 	return ib_sg_to_pages(ibmr, sg, sg_nents, sg_offset, irdma_set_page);
+-- 
+2.53.0
+

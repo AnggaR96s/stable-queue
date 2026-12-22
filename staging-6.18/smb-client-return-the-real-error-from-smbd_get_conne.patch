@@ -1,0 +1,261 @@
+From 4fea003d80f9f28a4a64533ef5bc60f907ab7f60 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Fri, 27 Nov 2026 13:41:35 +0100
+Subject: smb: client: return the real error from smbd_get_connection()
+
+From: Stefan Metzmacher <metze@samba.org>
+
+[ Upstream commit 082c447bbf2b482e116c91af2883a606e91fadcc ]
+
+smbd_get_connection() returned NULL on failure, so the callers had
+to make up an error: mount returned -ENOENT ("No such file or
+directory") and smbd_reconnect() as well, which hides the real
+reason, e.g. -ECONNREFUSED or -ENODEV if the route to the server
+uses a netdev without an RDMA device.
+
+Return an ERR_PTR() instead. If both ports fail, return the error of
+SMBD_PORT, unless it's -ENODEV, which is what the attempt with the
+wrong device type returns, as SMBD_PORT only allows iWarp devices and
+SMB_PORT doesn't allow them.
+
+Fixes: 2f8946464b11 ("CIFS: SMBD: Upper layer connects to SMBDirect session")
+Cc: stable@vger.kernel.org
+Cc: Paulo Alcantara <pc@manguebit.org>
+Cc: Namjae Jeon <linkinjeon@kernel.org>
+Cc: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+Cc: Shyam Prasad N <sprasad@microsoft.com>
+Cc: Tom Talpey <tom@talpey.com>
+Cc: Bharath SM <bharathsm@microsoft.com>
+Cc: Long Li <longli@microsoft.com>
+Cc: linux-cifs@vger.kernel.org
+Cc: samba-technical@lists.samba.org
+Signed-off-by: Stefan Metzmacher <metze@samba.org>
+Reviewed-by: Namjae Jeon <linkinjeon@kernel.org>
+Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+[ sashal: Adapted error handling from the shared SMB Direct socket implementation to the client's existing RDMA connection setup. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ fs/smb/client/connect.c   |  5 +--
+ fs/smb/client/smbdirect.c | 67 +++++++++++++++++++++++++--------------
+ fs/smb/client/smbdirect.h |  2 +-
+ 3 files changed, 47 insertions(+), 27 deletions(-)
+
+diff --git a/fs/smb/client/connect.c b/fs/smb/client/connect.c
+index 0b59f355f26cd..1a30fdf0bde51 100644
+--- a/fs/smb/client/connect.c
++++ b/fs/smb/client/connect.c
+@@ -1867,12 +1867,13 @@ cifs_get_tcp_session(struct smb3_fs_context *ctx,
+ #endif
+ 		tcp_ses->smbd_conn = smbd_get_connection(
+ 			tcp_ses, (struct sockaddr *)&ctx->dstaddr);
+-		if (tcp_ses->smbd_conn) {
++		if (!IS_ERR(tcp_ses->smbd_conn)) {
+ 			cifs_dbg(VFS, "RDMA transport established\n");
+ 			rc = 0;
+ 			goto smbd_connected;
+ 		} else {
+-			rc = -ENOENT;
++			rc = PTR_ERR(tcp_ses->smbd_conn);
++			tcp_ses->smbd_conn = NULL;
+ 			goto out_err_crypto_release;
+ 		}
+ 	}
+diff --git a/fs/smb/client/smbdirect.c b/fs/smb/client/smbdirect.c
+index d3bceda64a6fb..3493587d2e236 100644
+--- a/fs/smb/client/smbdirect.c
++++ b/fs/smb/client/smbdirect.c
+@@ -347,6 +347,9 @@ static int smbd_conn_upcall(
+ 	log_rdma_event(INFO, "event=%s status=%d\n",
+ 		event_name, event->status);
+ 
++	if (!sc->first_error && IS_ERR(SMBDIRECT_DEBUG_ERR_PTR(event->status)))
++		sc->first_error = event->status;
++
+ 	switch (event->event) {
+ 	case RDMA_CM_EVENT_ADDR_RESOLVED:
+ 		if (SMBDIRECT_CHECK_STATUS_DISCONNECT(sc, SMBDIRECT_SOCKET_RESOLVE_ADDR_RUNNING))
+@@ -465,6 +468,8 @@ static int smbd_conn_upcall(
+ 	case RDMA_CM_EVENT_UNREACHABLE:
+ 	case RDMA_CM_EVENT_REJECTED:
+ 		log_rdma_event(ERR, "connecting failed event=%s\n", event_name);
++		if (!sc->first_error && event->event == RDMA_CM_EVENT_REJECTED)
++			sc->first_error = -ECONNREFUSED;
+ 		sc->status = SMBDIRECT_SOCKET_RDMA_CONNECT_FAILED;
+ 		smbd_disconnect_rdma_work(&sc->disconnect_work);
+ 		break;
+@@ -970,7 +975,7 @@ static struct rdma_cm_id *smbd_create_id(
+ 		goto out;
+ 	}
+ 	if (sc->status != SMBDIRECT_SOCKET_RESOLVE_ROUTE_NEEDED) {
+-		rc = -EHOSTUNREACH;
++		rc = sc->first_error ?: -EHOSTUNREACH;
+ 		log_rdma_event(ERR, "rdma_resolve_addr() completed %i\n", rc);
+ 		goto out;
+ 	}
+@@ -997,7 +1002,7 @@ static struct rdma_cm_id *smbd_create_id(
+ 		goto out;
+ 	}
+ 	if (sc->status != SMBDIRECT_SOCKET_RDMA_CONNECT_NEEDED) {
+-		rc = -ENETUNREACH;
++		rc = sc->first_error ?: -ENETUNREACH;
+ 		log_rdma_event(ERR, "rdma_resolve_route() completed %i\n", rc);
+ 		goto out;
+ 	}
+@@ -1966,6 +1971,8 @@ void smbd_destroy(struct TCP_Server_Info *server)
+  */
+ int smbd_reconnect(struct TCP_Server_Info *server)
+ {
++	struct smbd_connection *conn;
++
+ 	log_rdma_event(INFO, "reconnecting rdma session\n");
+ 
+ 	if (!server->smbd_conn) {
+@@ -1984,16 +1991,17 @@ int smbd_reconnect(struct TCP_Server_Info *server)
+ 
+ create_conn:
+ 	log_rdma_event(INFO, "creating rdma session\n");
+-	server->smbd_conn = smbd_get_connection(
+-		server, (struct sockaddr *) &server->dstaddr);
+-
+-	if (server->smbd_conn) {
+-		cifs_dbg(VFS, "RDMA transport re-established\n");
+-		trace_smb3_smbd_connect_done(server->hostname, server->conn_id, &server->dstaddr);
+-		return 0;
++	conn = smbd_get_connection(server, (struct sockaddr *)&server->dstaddr);
++	if (IS_ERR(conn)) {
++		server->smbd_conn = NULL;
++		trace_smb3_smbd_connect_err(server->hostname, server->conn_id, &server->dstaddr);
++		return PTR_ERR(conn);
+ 	}
+-	trace_smb3_smbd_connect_err(server->hostname, server->conn_id, &server->dstaddr);
+-	return -ENOENT;
++
++	server->smbd_conn = conn;
++	cifs_dbg(VFS, "RDMA transport re-established\n");
++	trace_smb3_smbd_connect_done(server->hostname, server->conn_id, &server->dstaddr);
++	return 0;
+ }
+ 
+ static void destroy_caches(struct smbdirect_socket *sc)
+@@ -2090,12 +2098,14 @@ static struct smbd_connection *_smbd_get_connection(
+ 
+ 	info = kzalloc(sizeof(struct smbd_connection), GFP_KERNEL);
+ 	if (!info)
+-		return NULL;
++		return ERR_PTR(-ENOMEM);
+ 	sc = &info->socket;
+ 	scnprintf(wq_name, ARRAY_SIZE(wq_name), "smbd_%p", sc);
+ 	workqueue = create_workqueue(wq_name);
+-	if (!workqueue)
++	if (!workqueue) {
++		rc = -ENOMEM;
+ 		goto create_wq_failed;
++	}
+ 	smbdirect_socket_init(sc);
+ 	sc->workqueue = workqueue;
+ 	sp = &sc->parameters;
+@@ -2123,6 +2133,7 @@ static struct smbd_connection *_smbd_get_connection(
+ 		goto create_id_failed;
+ 	}
+ 
++	rc = -EINVAL;
+ 	if (sp->send_credit_target > sc->ib.dev->attrs.max_cqe ||
+ 	    sp->send_credit_target > sc->ib.dev->attrs.max_qp_wr) {
+ 		log_rdma_event(ERR, "consider lowering send_credit_target = %d. Possible CQE overrun, device reporting max_cqe %d max_qp_wr %d\n",
+@@ -2183,6 +2194,7 @@ static struct smbd_connection *_smbd_get_connection(
+ 		ib_alloc_cq_any(sc->ib.dev, sc,
+ 				qp_cap.max_send_wr, IB_POLL_SOFTIRQ);
+ 	if (IS_ERR(sc->ib.send_cq)) {
++		rc = PTR_ERR(sc->ib.send_cq);
+ 		sc->ib.send_cq = NULL;
+ 		goto alloc_cq_failed;
+ 	}
+@@ -2191,6 +2203,7 @@ static struct smbd_connection *_smbd_get_connection(
+ 		ib_alloc_cq_any(sc->ib.dev, sc,
+ 				qp_cap.max_recv_wr, IB_POLL_SOFTIRQ);
+ 	if (IS_ERR(sc->ib.recv_cq)) {
++		rc = PTR_ERR(sc->ib.recv_cq);
+ 		sc->ib.recv_cq = NULL;
+ 		goto alloc_cq_failed;
+ 	}
+@@ -2244,12 +2257,16 @@ static struct smbd_connection *_smbd_get_connection(
+ 		goto rdma_connect_failed;
+ 	}
+ 
+-	wait_event_interruptible_timeout(
++	rc = wait_event_interruptible_timeout(
+ 		sc->status_wait,
+ 		sc->status != SMBDIRECT_SOCKET_RDMA_CONNECT_RUNNING,
+ 		msecs_to_jiffies(sp->rdma_connect_timeout_msec));
+ 
+ 	if (sc->status != SMBDIRECT_SOCKET_NEGOTIATE_NEEDED) {
++		if (!rc)
++			rc = -ETIMEDOUT;
++		else if (rc > 0)
++			rc = sc->first_error ?: -ECONNABORTED;
+ 		log_rdma_event(ERR, "rdma_connect failed port=%d\n", port);
+ 		goto rdma_connect_failed;
+ 	}
+@@ -2292,7 +2309,7 @@ static struct smbd_connection *_smbd_get_connection(
+ 	/* At this point, need to a full transport shutdown */
+ 	server->smbd_conn = info;
+ 	smbd_destroy(server);
+-	return NULL;
++	return ERR_PTR(rc);
+ 
+ negotiation_failed:
+ 	disable_delayed_work_sync(&sc->idle.timer_work);
+@@ -2323,7 +2340,7 @@ static struct smbd_connection *_smbd_get_connection(
+ 	destroy_workqueue(sc->workqueue);
+ create_wq_failed:
+ 	kfree(info);
+-	return NULL;
++	return ERR_PTR(rc);
+ }
+ 
+ struct smbd_connection *smbd_get_connection(
+@@ -2331,18 +2348,20 @@ struct smbd_connection *smbd_get_connection(
+ {
+ 	struct smbd_connection *ret;
+ 	const struct smbdirect_socket_parameters *sp;
+-	int port = SMBD_PORT;
+ 
+-try_again:
+-	ret = _smbd_get_connection(server, dstaddr, port);
++	ret = _smbd_get_connection(server, dstaddr, SMBD_PORT);
+ 
+ 	/* Try SMB_PORT if SMBD_PORT doesn't work */
+-	if (!ret && port == SMBD_PORT) {
+-		port = SMB_PORT;
+-		goto try_again;
++	if (IS_ERR(ret)) {
++		struct smbd_connection *ret2;
++
++		ret2 = _smbd_get_connection(server, dstaddr, SMB_PORT);
++		/* Prefer the SMBD_PORT error unless it found no RDMA device. */
++		if (!IS_ERR(ret2) || PTR_ERR(ret) == -ENODEV)
++			ret = ret2;
+ 	}
+-	if (!ret)
+-		return NULL;
++	if (IS_ERR(ret))
++		return ret;
+ 
+ 	sp = &ret->socket.parameters;
+ 
+diff --git a/fs/smb/client/smbdirect.h b/fs/smb/client/smbdirect.h
+index 577d37dbeb8a3..05b23cca921ef 100644
+--- a/fs/smb/client/smbdirect.h
++++ b/fs/smb/client/smbdirect.h
+@@ -66,7 +66,7 @@ void smbd_deregister_mr(struct smbdirect_mr_io *mr);
+ #define cifs_rdma_enabled(server)	0
+ struct smbd_connection {};
+ static inline void *smbd_get_connection(
+-	struct TCP_Server_Info *server, struct sockaddr *dstaddr) {return NULL;}
++	struct TCP_Server_Info *server, struct sockaddr *dstaddr) {return ERR_PTR(-EOPNOTSUPP); }
+ static inline int smbd_reconnect(struct TCP_Server_Info *server) {return -1; }
+ static inline void smbd_destroy(struct TCP_Server_Info *server) {}
+ static inline int smbd_recv(struct smbd_connection *info, struct msghdr *msg) {return -1; }
+-- 
+2.53.0
+

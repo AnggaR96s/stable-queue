@@ -1,0 +1,116 @@
+From f16796a97188f292b81a98b90760ea8157f754c9 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Sun, 8 Nov 2026 20:15:39 +1100
+Subject: drm/amdkfd: preserve the byte address when removing retry faults
+
+From: Aveline Noir <jm5905938@gmail.com>
+
+[ Upstream commit f37d2c36832eb335b96c29cf41a1b5ac3e86de0a ]
+
+svm_range_restore_pages() receives a CPU page number, but passes it
+unchanged to amdgpu_gmc_filter_faults_remove() when recovery is deferred
+or returns -EAGAIN. The software fault filter uses a byte address and
+PASID as its key, so this can leave the fault filtered until the entry
+ages out.
+
+Pass the original byte address to svm_range_restore_pages() and derive
+the CPU page number locally for range operations. Use the original
+address for both filter removals. This also preserves the GPU subpage
+offset when CPU pages are larger than the 4 KiB GPU page size.
+
+Fixes: b3dc91f97317 ("drm/amdkfd: enable subsequent retry fault")
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://lore.kernel.org/r/sashiko-outbox-203586@kernel.org
+Signed-off-by: Aveline Noir <jm5905938@gmail.com>
+Reviewed-by: Felix Kuehling <felix.kuehling@amd.com>
+Signed-off-by: Felix Kuehling <felix.kuehling@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+(cherry picked from commit 1686421350c18d4943a72e795846d114ea78bf05)
+Cc: stable@vger.kernel.org
+[ sashal: Moved GPU page conversion after the svm_range_restore_pages() call with its existing adev argument. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c | 4 ++--
+ drivers/gpu/drm/amd/amdkfd/kfd_svm.c   | 7 ++++---
+ drivers/gpu/drm/amd/amdkfd/kfd_svm.h   | 4 ++--
+ 3 files changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 240089053cf49..4d452761f498f 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -2569,14 +2569,14 @@ bool amdgpu_vm_handle_fault(struct amdgpu_device *adev, u32 pasid,
+ 	if (!root)
+ 		return false;
+ 
+-	addr /= AMDGPU_GPU_PAGE_SIZE;
+-
+ 	if (is_compute_context &&
+ 	    !svm_range_restore_pages(adev, pasid, addr, write_fault)) {
+ 		amdgpu_bo_unref(&root);
+ 		return true;
+ 	}
+ 
++	addr /= AMDGPU_GPU_PAGE_SIZE;
++
+ 	r = amdgpu_bo_reserve(root, true);
+ 	if (r)
+ 		goto error_unref;
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_svm.c b/drivers/gpu/drm/amd/amdkfd/kfd_svm.c
+index 338437c7f58b7..63503f0394aff 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_svm.c
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_svm.c
+@@ -2850,8 +2850,9 @@ svm_fault_allowed(struct vm_area_struct *vma, bool write_fault)
+ 
+ int
+ svm_range_restore_pages(struct amdgpu_device *adev, unsigned int pasid,
+-			uint64_t addr, bool write_fault)
++			uint64_t fault_addr, bool write_fault)
+ {
++	uint64_t addr = fault_addr >> PAGE_SHIFT;
+ 	struct mm_struct *mm = NULL;
+ 	struct svm_range_list *svms;
+ 	struct svm_range *prange;
+@@ -2933,7 +2934,7 @@ svm_range_restore_pages(struct amdgpu_device *adev, unsigned int pasid,
+ 	mutex_lock(&prange->migrate_mutex);
+ 
+ 	if (svm_range_skip_recover(prange)) {
+-		amdgpu_gmc_filter_faults_remove(adev, addr, pasid);
++		amdgpu_gmc_filter_faults_remove(adev, fault_addr, pasid);
+ 		r = 0;
+ 		goto out_unlock_range;
+ 	}
+@@ -3031,7 +3032,7 @@ svm_range_restore_pages(struct amdgpu_device *adev, unsigned int pasid,
+ 
+ 	if (r == -EAGAIN) {
+ 		pr_debug("recover vm fault later\n");
+-		amdgpu_gmc_filter_faults_remove(adev, addr, pasid);
++		amdgpu_gmc_filter_faults_remove(adev, fault_addr, pasid);
+ 		r = 0;
+ 	}
+ 	return r;
+diff --git a/drivers/gpu/drm/amd/amdkfd/kfd_svm.h b/drivers/gpu/drm/amd/amdkfd/kfd_svm.h
+index 7a33b93f9df6f..c7504933a9ac9 100644
+--- a/drivers/gpu/drm/amd/amdkfd/kfd_svm.h
++++ b/drivers/gpu/drm/amd/amdkfd/kfd_svm.h
+@@ -172,7 +172,7 @@ int svm_range_split_by_granularity(struct kfd_process *p, struct mm_struct *mm,
+ 			       unsigned long addr, struct svm_range *parent,
+ 			       struct svm_range *prange);
+ int svm_range_restore_pages(struct amdgpu_device *adev,
+-			    unsigned int pasid, uint64_t addr, bool write_fault);
++			    unsigned int pasid, uint64_t fault_addr, bool write_fault);
+ int svm_range_schedule_evict_svm_bo(struct amdgpu_amdkfd_fence *fence);
+ void svm_range_add_list_work(struct svm_range_list *svms,
+ 			     struct svm_range *prange, struct mm_struct *mm,
+@@ -219,7 +219,7 @@ static inline void svm_range_list_fini(struct kfd_process *p)
+ }
+ 
+ static inline int svm_range_restore_pages(struct amdgpu_device *adev,
+-					  unsigned int pasid, uint64_t addr,
++					  unsigned int pasid, uint64_t fault_addr,
+ 					  bool write_fault)
+ {
+ 	return -EFAULT;
+-- 
+2.53.0
+

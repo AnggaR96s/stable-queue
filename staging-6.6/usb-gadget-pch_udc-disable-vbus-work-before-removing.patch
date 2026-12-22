@@ -1,0 +1,121 @@
+From 7ccaf54cc5a4ea26fa35d4d088d47765e6f40a02 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Thu, 17 Sep 2026 14:38:56 -0500
+Subject: usb: gadget: pch_udc: Disable VBUS work before removing the gadget
+
+From: Myeonghun Pak <mhun512@gmail.com>
+
+[ Upstream commit b5ffda46ae0d8713963dffdb1caac82275edc3d8 ]
+
+The GPIO IRQ can queue irq_work_fall and irq_work_rise, and the PCI IRQ
+can also queue irq_work_fall. Neither work is drained during removal, so
+its callback can access the gadget driver or controller state after
+teardown has started, or the device structure after it has been freed.
+
+Disable and drain both works before unregistering the gadget. Disabling
+also prevents the IRQ handlers from requeuing them while their IRQs are
+still registered. Initialize both works unconditionally before requesting
+the GPIO IRQ so removal can disable them even without a GPIO IRQ.
+
+This issue was identified during our ongoing static-analysis research
+while reviewing kernel code.
+
+Fixes: dd63180b758d ("usb: gadget: pch_udc: Detecting VBUS through GPIO")
+Fixes: 637b78eb31e0 ("usb: gadget: pch_udc: Detecting VBUS through GPIO with interrupt")
+Cc: stable@kernel.org # 6.10+
+Assisted-by: LLM
+Co-developed-by: Ijae Kim <ae878000@gmail.com>
+Signed-off-by: Ijae Kim <ae878000@gmail.com>
+Signed-off-by: Myeonghun Pak <mhun512@gmail.com>
+Reviewed-by: Ivy Lopez <skunkolee@gmail.com>
+Link: https://patch.msgid.link/CAGEsz8GQR2vJ8ddedaLg=Yq_RoeTxgoXTQ4-QS8mJpDXNn36qA@mail.gmail.com
+Signed-off-by: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+[ sashal: Replaced the missing disable_work_sync() with cancel_work_sync() guarded by a work_disabled flag and synchronize_irq(). ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/usb/gadget/udc/pch_udc.c | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/usb/gadget/udc/pch_udc.c b/drivers/usb/gadget/udc/pch_udc.c
+index c982fac3f72eb..1e5b22c1bda1c 100644
+--- a/drivers/usb/gadget/udc/pch_udc.c
++++ b/drivers/usb/gadget/udc/pch_udc.c
+@@ -301,12 +301,14 @@ struct pch_udc_ep {
+  *					for detecting VBUS
+  * @port:		gpio descriptor for the VBUS GPIO
+  * @intr:		gpio interrupt number
++ * @work_disabled:	prevent IRQ handlers from queuing VBUS work on removal
+  * @irq_work_fall:	Structure for WorkQueue
+  * @irq_work_rise:	Structure for WorkQueue
+  */
+ struct pch_vbus_gpio_data {
+ 	struct gpio_desc	*port;
+ 	int			intr;
++	bool			work_disabled;
+ 	struct work_struct	irq_work_fall;
+ 	struct work_struct	irq_work_rise;
+ };
+@@ -1349,6 +1351,9 @@ static irqreturn_t pch_vbus_gpio_irq(int irq, void *data)
+ 	if (!dev->vbus_gpio.port || !dev->vbus_gpio.intr)
+ 		return IRQ_NONE;
+ 
++	if (READ_ONCE(dev->vbus_gpio.work_disabled))
++		return IRQ_HANDLED;
++
+ 	if (pch_vbus_gpio_get_value(dev))
+ 		schedule_work(&dev->vbus_gpio.irq_work_rise);
+ 	else
+@@ -1374,6 +1379,8 @@ static int pch_vbus_gpio_init(struct pch_udc_dev *dev)
+ 
+ 	dev->vbus_gpio.port = NULL;
+ 	dev->vbus_gpio.intr = 0;
++	INIT_WORK(&dev->vbus_gpio.irq_work_fall, pch_vbus_gpio_work_fall);
++	INIT_WORK(&dev->vbus_gpio.irq_work_rise, pch_vbus_gpio_work_rise);
+ 
+ 	/* Retrieve the GPIO line from the USB gadget device */
+ 	gpiod = devm_gpiod_get_optional(d, NULL, GPIOD_IN);
+@@ -1382,7 +1389,6 @@ static int pch_vbus_gpio_init(struct pch_udc_dev *dev)
+ 	gpiod_set_consumer_name(gpiod, "pch_vbus");
+ 
+ 	dev->vbus_gpio.port = gpiod;
+-	INIT_WORK(&dev->vbus_gpio.irq_work_fall, pch_vbus_gpio_work_fall);
+ 
+ 	irq_num = gpiod_to_irq(gpiod);
+ 	if (irq_num > 0) {
+@@ -1391,8 +1397,6 @@ static int pch_vbus_gpio_init(struct pch_udc_dev *dev)
+ 			"vbus_detect", dev);
+ 		if (!err) {
+ 			dev->vbus_gpio.intr = irq_num;
+-			INIT_WORK(&dev->vbus_gpio.irq_work_rise,
+-				pch_vbus_gpio_work_rise);
+ 		} else {
+ 			pr_err("%s: can't request irq %d, err: %d\n",
+ 				__func__, irq_num, err);
+@@ -2669,7 +2673,8 @@ static void pch_udc_dev_isr(struct pch_udc_dev *dev, u32 dev_intr)
+ 			pch_udc_reconnect(dev);
+ 		} else if ((dev->vbus_session == 0)
+ 			&& (vbus == 1)
+-			&& !dev->vbus_gpio.intr)
++			&& !dev->vbus_gpio.intr
++			&& !READ_ONCE(dev->vbus_gpio.work_disabled))
+ 			schedule_work(&dev->vbus_gpio.irq_work_fall);
+ 
+ 		dev_dbg(&dev->pdev->dev, "USB_SUSPEND\n");
+@@ -3013,6 +3018,14 @@ static void pch_udc_remove(struct pci_dev *pdev)
+ {
+ 	struct pch_udc_dev	*dev = pci_get_drvdata(pdev);
+ 
++	/* Wait for IRQ handlers that already passed the work_disabled check. */
++	WRITE_ONCE(dev->vbus_gpio.work_disabled, true);
++	if (dev->vbus_gpio.intr)
++		synchronize_irq(dev->vbus_gpio.intr);
++	synchronize_irq(pdev->irq);
++	cancel_work_sync(&dev->vbus_gpio.irq_work_fall);
++	cancel_work_sync(&dev->vbus_gpio.irq_work_rise);
++
+ 	usb_del_gadget_udc(&dev->gadget);
+ 
+ 	/* gadget driver must not be registered */
+-- 
+2.53.0
+

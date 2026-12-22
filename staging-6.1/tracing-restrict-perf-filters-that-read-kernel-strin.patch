@@ -1,0 +1,89 @@
+From 73ac1566bb1439f8b48a777e2cd6177440c28fcb Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Tue, 6 Oct 2026 15:40:05 -0700
+Subject: tracing: Restrict perf filters that read kernel strings
+
+From: Kyle Zeng <kylebot@openai.com>
+
+[ Upstream commit 9eb7e9068b26120b201e4b10237a5bbe5b95d855 ]
+
+A task-bound, counting-only syscall tracepoint can be opened without
+permission to read raw kernel tracepoint data. Setting exclude_kernel
+does not prevent its filter from running: perf_syscall_enter() submits
+the saved user-mode registers.
+
+Pointer-string filters use FILTER_PRED_FN_PCHAR by default, which reads
+through strncpy_from_kernel_nofault(). For sys_enter_openat, for example,
+the filename field comes directly from a syscall argument. An
+unprivileged caller can pass a kernel address, install a filter such as
+'filename ~ "Linux version*"', and use the event count to test the
+contents of kernel memory, even with perf_event_paranoid=2.
+
+Check the compiled filter before installing it and require the same
+kernel and raw-tracepoint permissions as access to raw kernel tracepoint
+data for FILTER_PRED_FN_PCHAR. Inspect every predicate so that other
+events, operators, and boolean expressions cannot bypass the check.
+Return the permission error through the existing cleanup path before
+publishing the filter.
+
+Keep user-pointer (.ustring) and record-local predicates available under
+the existing policy. This leaves tracefs filtering and authorized kernel
+string filtering unchanged.
+
+Link: https://patch.msgid.link/20261006224005.49636-1-kylebot@openai.com
+Fixes: 5967bd5c4239 ("tracing: Let filter_assign_type() detect FILTER_PTR_STRING")
+Assisted-by: Codex:gpt-6-astra
+Signed-off-by: Kyle Zeng <kylebot@openai.com>
+Reviewed-by: Masami Hiramatsu (Google) <mhiramat@kernel.org>
+Signed-off-by: Steven Rostedt <rostedt@goodmis.org>
+[ sashal: Passed &event->attr to both perf permission checks inlined in ftrace_profile_set_filter(). ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ kernel/trace/trace_events_filter.c | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/trace/trace_events_filter.c b/kernel/trace/trace_events_filter.c
+index 232565dccf6ac..fe1199b090fda 100644
+--- a/kernel/trace/trace_events_filter.c
++++ b/kernel/trace/trace_events_filter.c
+@@ -2295,9 +2295,10 @@ static int ftrace_function_set_filter(struct perf_event *event,
+ int ftrace_profile_set_filter(struct perf_event *event, int event_id,
+ 			      char *filter_str)
+ {
+-	int err;
++	int i, err;
+ 	struct event_filter *filter = NULL;
+ 	struct trace_event_call *call;
++	struct prog_entry *prog;
+ 
+ 	mutex_lock(&event_mutex);
+ 
+@@ -2315,6 +2316,25 @@ int ftrace_profile_set_filter(struct perf_event *event, int event_id,
+ 	if (err)
+ 		goto free_filter;
+ 
++	prog = rcu_dereference_protected(filter->prog,
++					 lockdep_is_held(&event_mutex));
++	for (i = 0; prog[i].pred; i++) {
++		if (prog[i].pred->fn_num != FILTER_PRED_FN_PCHAR)
++			continue;
++
++		/*
++		 * Even a counting filter can reveal kernel string data.
++		 * Require the same access as raw kernel tracepoints.
++		 */
++		err = perf_allow_kernel(&event->attr);
++		if (err)
++			goto free_filter;
++		err = perf_allow_tracepoint(&event->attr);
++		if (err)
++			goto free_filter;
++		break;
++	}
++
+ 	if (ftrace_event_is_function(call))
+ 		err = ftrace_function_set_filter(event, filter);
+ 	else
+-- 
+2.53.0
+

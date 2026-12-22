@@ -1,0 +1,107 @@
+From 3e633b0f2da09c1d54ed09b4fd71f839b0432c40 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Mon, 30 Nov 2026 23:29:07 +0100
+Subject: smb: smbdirect: don't expose DMA addresses as iova of our MRs
+
+From: Stefan Metzmacher <metze@samba.org>
+
+[ Upstream commit bb1a167d17eba1a77efe02e128424500bd956081 ]
+
+ib_map_mr_sg() uses the DMA address of the first page as iova of the
+MR and smbdirect sends that iova to the peer as offset of the buffer
+descriptor, so the peer learns our DMA addresses, without an IOMMU
+these are the physical addresses of the buffers.
+
+The peer just uses the offset as base address of its RDMA READs and
+WRITEs, so the value is up to us, the hardware only needs the offset
+within the first page in the low bits of the iova. So keep these bits,
+leave the rest of the low 24 bits zero (more for a page size above
+16 MiB), so that the addresses the peer uses show the position within
+the MR in traces, and put random bits above them up to bit 55, which
+also makes it harder to reuse an old offset with a token whose key
+wrapped around.
+
+The top byte is always 0, so iova + length stays far below 2^64 even
+for a length of U32_MAX. This also avoids a problem with irdma: with
+an IOMMU that allocates IOVAs top-down, the first 64-bit IOVA range of
+a device ends exactly at 2^64. If that is the buffer of an MR,
+iova + length is 0 and irdma rejects the RDMA READ of the peer with
+IRDMA_AE_AMP_TO_WRAP (ae_id 0x10a), even if the last byte of the MR is
+at 2^64 - 1, so the connection is torn down.
+
+Fixes: c7398583340a ("CIFS: SMBD: Implement RDMA memory registration")
+Cc: stable@vger.kernel.org
+Cc: Namjae Jeon <linkinjeon@kernel.org>
+Cc: Paulo Alcantara <pc@manguebit.org>
+Cc: Tom Talpey <tom@talpey.com>
+Cc: Tatyana Nikolova <tatyana.e.nikolova@intel.com>
+Cc: Jacob Moroni <jmoroni@google.com>
+Cc: linux-cifs@vger.kernel.org
+Cc: samba-technical@lists.samba.org
+Cc: linux-rdma@vger.kernel.org
+Reviewed-by: Paulo Alcantara <pc@manguebit.org>
+Signed-off-by: Stefan Metzmacher <metze@samba.org>
+Signed-off-by: Namjae Jeon <linkinjeon@kernel.org>
+[ sashal: Replaced mr with the existing smbdirect_mr variable in smbd_register_mr(). ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ fs/smb/client/smbdirect.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/fs/smb/client/smbdirect.c b/fs/smb/client/smbdirect.c
+index 734cb5fa161a8..f51a9a6160e80 100644
+--- a/fs/smb/client/smbdirect.c
++++ b/fs/smb/client/smbdirect.c
+@@ -6,6 +6,7 @@
+  */
+ #include <linux/module.h>
+ #include <linux/highmem.h>
++#include <linux/random.h>
+ #include "smbdirect.h"
+ #include "cifs_debug.h"
+ #include "cifsproto.h"
+@@ -2347,6 +2348,8 @@ struct smbd_mr *smbd_register_mr(struct smbd_connection *info,
+ 	int rc, num_pages;
+ 	enum dma_data_direction dir;
+ 	struct ib_reg_wr *reg_wr;
++	u64 random_bits, page_offset;
++	unsigned int shift;
+ 
+ 	num_pages = iov_iter_npages(iter, info->max_frmr_depth + 1);
+ 	if (num_pages > info->max_frmr_depth) {
+@@ -2395,6 +2398,32 @@ struct smbd_mr *smbd_register_mr(struct smbd_connection *info,
+ 		goto map_mr_error;
+ 	}
+ 
++	/*
++	 * ib_map_mr_sg() uses the DMA address of the first page as
++	 * iova, which goes to the peer as offset of the buffer
++	 * descriptor. Don't expose DMA addresses (without an IOMMU
++	 * physical addresses) to the peer, the hardware only needs
++	 * the offset within the first page in the low bits, all
++	 * other bits are up to us.
++	 *
++	 * The low 24 bits (or more for a page size above 16 MiB) are
++	 * only that page offset, so in traces they show the position
++	 * within the MR plus that offset (an SMB3 READ/WRITE is at
++	 * most 16 MiB). The bits above up to bit 55 are random, which
++	 * makes it harder to reuse an old offset with a token whose
++	 * key wrapped around.
++	 *
++	 * The top byte is always 0, so iova + length stays far below
++	 * 2^64 even for a length of U32_MAX. irdma rejects the access
++	 * to an MR ending exactly at 2^64 with IRDMA_AE_AMP_TO_WRAP,
++	 * which happened with an IOMMU that allocates the first
++	 * 64-bit IOVA range at the very top.
++	 */
++	shift = max_t(unsigned int, 24, ilog2(smbdirect_mr->mr->page_size));
++	random_bits = ((u64)get_random_u32() << shift) & GENMASK_ULL(55, 24);
++	page_offset = smbdirect_mr->mr->iova & (smbdirect_mr->mr->page_size - 1);
++	smbdirect_mr->mr->iova = random_bits | page_offset;
++
+ 	ib_update_fast_reg_key(smbdirect_mr->mr,
+ 		ib_inc_rkey(smbdirect_mr->mr->rkey));
+ 	reg_wr = &smbdirect_mr->wr;
+-- 
+2.53.0
+

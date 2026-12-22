@@ -1,0 +1,82 @@
+From 90f52497d987e5ed8ce98aad701cf7df95595d51 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Mon, 30 Nov 2026 16:52:53 -0800
+Subject: vsock: only undo SS_CONNECTING when connect() fails
+
+From: Bobby Eshleman <bobbyeshleman@meta.com>
+
+[ Upstream commit a2966c7be52ff8f9833cb28ca82af908bef3cb92 ]
+
+vsock_connect() sleeps with the socket unlocked. Meanwhile the transport
+can complete the handshake, setting sock->state to SS_CONNECTED, and then
+reset the connection, e.g. in vhost_vsock_reset_orphans(),
+virtio_vsock_reset_sock() or vmci_transport_handle_detach(). When
+connect() gets the lock back, it finds sk_err set and moves the socket
+back to SS_UNCONNECTED. Userspace can then connect() the socket again,
+and a connect() to a CID on another transport makes
+vsock_assign_transport() release the transport the socket was connected
+on.
+
+Only move the socket back to SS_UNCONNECTED if it is still
+SS_CONNECTING. A socket that got connected stays SS_CONNECTED, and
+another connect() fails with -EISCONN.
+
+Likewise, only move sk_state to TCP_CLOSE if it is still TCP_SYN_SENT.
+Otherwise a second thread blocked in connect() on the same socket can
+time out after the first one failed and called listen(), and overwrite
+TCP_LISTEN.
+
+Fixes: d021c344051a ("VSOCK: Introduce VM Sockets")
+Reported-by: Kyle Zeng <kylebot@openai.com>
+Link: https://lore.kernel.org/netdev/20260909-vsock-connect-reset-closing-v1-1-50298b9ccfbf@rbox.co/
+Suggested-by: Michal Luczaj <mhal@rbox.co>
+Reviewed-by: Michal Luczaj <mhal@rbox.co>
+Signed-off-by: Bobby Eshleman <bobbyeshleman@meta.com>
+Reviewed-by: Stefano Garzarella <sgarzare@redhat.com>
+Link: https://patch.msgid.link/20261130-vsock-connect-close-v3-1-7a9abc4e3474@meta.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+[ sashal: Inlined the upstream helper's checks at both call sites in vsock_connect() while retaining its older struct sockaddr * signature. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ net/vmw_vsock/af_vsock.c | 18 ++++++++++++++----
+ 1 file changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/net/vmw_vsock/af_vsock.c b/net/vmw_vsock/af_vsock.c
+index 3448a838b02f3..84c25e5ea1e85 100644
+--- a/net/vmw_vsock/af_vsock.c
++++ b/net/vmw_vsock/af_vsock.c
+@@ -1622,8 +1622,10 @@ static int vsock_connect(struct socket *sock, struct sockaddr *addr,
+ 			 * sk_state == TCP_SYN_SENT, which hereby we break.
+ 			 * In such case VIRTIO_VSOCK_OP_RST will follow.
+ 			 */
+-			sk->sk_state = TCP_CLOSE;
+-			sock->state = SS_UNCONNECTED;
++			if (sk->sk_state == TCP_SYN_SENT)
++				sk->sk_state = TCP_CLOSE;
++			if (sock->state == SS_CONNECTING)
++				sock->state = SS_UNCONNECTED;
+ 
+ 			/* Try to cancel VIRTIO_VSOCK_OP_REQUEST skb sent out by
+ 			 * transport->connect().
+@@ -1638,8 +1640,16 @@ static int vsock_connect(struct socket *sock, struct sockaddr *addr,
+ 
+ 	err = sock_error(sk);
+ 	if (err) {
+-		sk->sk_state = TCP_CLOSE;
+-		sock->state = SS_UNCONNECTED;
++		/* Undo only the state this connect() attempt set. While we slept,
++		 * the transport may have connected and then reset the socket
++		 * (it is still in vsock_connected_table, so it must not go back
++		 * to SS_UNCONNECTED), or another thread may have turned it into
++		 * a listener.
++		 */
++		if (sk->sk_state == TCP_SYN_SENT)
++			sk->sk_state = TCP_CLOSE;
++		if (sock->state == SS_CONNECTING)
++			sock->state = SS_UNCONNECTED;
+ 	}
+ 
+ out_wait:
+-- 
+2.53.0
+

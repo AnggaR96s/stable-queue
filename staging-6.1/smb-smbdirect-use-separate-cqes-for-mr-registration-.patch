@@ -1,0 +1,113 @@
+From 66e3fe9992f06f9ff56215f1a009d34674584f2d Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Mon, 30 Nov 2026 23:29:04 +0100
+Subject: smb: smbdirect: use separate cqes for MR registration and
+ invalidation
+
+From: Stefan Metzmacher <metze@samba.org>
+
+[ Upstream commit 108fabae9ab2430f29bc0510b158c92506f6331f ]
+
+smbdirect_connection_register_mr_io() posts a signaled IB_WR_REG_MR
+with mr->cqe.done = smbdirect_connection_mr_io_register_done, and
+smbdirect_connection_deregister_mr_io() reused the same mr->cqe for
+IB_WR_LOCAL_INV, overwriting cqe.done with
+smbdirect_connection_mr_io_local_inv_done.
+
+If the deregistration happens before the REG_MR completion was
+polled, that completion already ran local_inv_done(): it set the mr
+to SMBDIRECT_MR_INVALIDATED and completed invalidate_done too early,
+so the mr went back to SMBDIRECT_MR_READY (and ready.count++) while
+the LOCAL_INV was still outstanding. Its real completion later set the
+already reused mr to SMBDIRECT_MR_INVALIDATED again, leaving
+ready.count counting mrs that are no longer READY, which can make
+smbdirect_connection_get_mr_io() spin forever.
+
+Rename mr->cqe to mr->reg_cqe and add a separate mr->inv_cqe for the
+LOCAL_INV.
+
+Fixes: c7398583340a ("CIFS: SMBD: Implement RDMA memory registration")
+Cc: stable@vger.kernel.org
+Cc: Namjae Jeon <linkinjeon@kernel.org>
+Cc: Paulo Alcantara <pc@manguebit.org>
+Cc: Tom Talpey <tom@talpey.com>
+Cc: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+Cc: linux-cifs@vger.kernel.org
+Cc: samba-technical@lists.samba.org
+Reviewed-by: Paulo Alcantara <pc@manguebit.org>
+Signed-off-by: Stefan Metzmacher <metze@samba.org>
+Signed-off-by: Namjae Jeon <linkinjeon@kernel.org>
+[ sashal: Applied the change to the older SMB client implementation because the upstream target files were absent. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ fs/smb/client/smbdirect.c | 12 ++++++------
+ fs/smb/client/smbdirect.h |  9 ++++++++-
+ 2 files changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/fs/smb/client/smbdirect.c b/fs/smb/client/smbdirect.c
+index 2439be806a6bf..cbde2ef002403 100644
+--- a/fs/smb/client/smbdirect.c
++++ b/fs/smb/client/smbdirect.c
+@@ -2178,7 +2178,7 @@ static void register_mr_done(struct ib_cq *cq, struct ib_wc *wc)
+ 	if (wc->status) {
+ 		log_rdma_mr(ERR, "status=%d\n", wc->status);
+ 		cqe = wc->wr_cqe;
+-		mr = container_of(cqe, struct smbd_mr, cqe);
++		mr = container_of(cqe, struct smbd_mr, reg_cqe);
+ 		smbd_disconnect_rdma_connection(mr->conn);
+ 	}
+ }
+@@ -2436,8 +2436,8 @@ struct smbd_mr *smbd_register_mr(
+ 		ib_inc_rkey(smbdirect_mr->mr->rkey));
+ 	reg_wr = &smbdirect_mr->wr;
+ 	reg_wr->wr.opcode = IB_WR_REG_MR;
+-	smbdirect_mr->cqe.done = register_mr_done;
+-	reg_wr->wr.wr_cqe = &smbdirect_mr->cqe;
++	smbdirect_mr->reg_cqe.done = register_mr_done;
++	reg_wr->wr.wr_cqe = &smbdirect_mr->reg_cqe;
+ 	reg_wr->wr.num_sge = 0;
+ 	reg_wr->wr.send_flags = IB_SEND_SIGNALED;
+ 	reg_wr->mr = smbdirect_mr->mr;
+@@ -2479,7 +2479,7 @@ static void local_inv_done(struct ib_cq *cq, struct ib_wc *wc)
+ 	struct ib_cqe *cqe;
+ 
+ 	cqe = wc->wr_cqe;
+-	smbdirect_mr = container_of(cqe, struct smbd_mr, cqe);
++	smbdirect_mr = container_of(cqe, struct smbd_mr, inv_cqe);
+ 	smbdirect_mr->state = MR_INVALIDATED;
+ 	if (wc->status != IB_WC_SUCCESS) {
+ 		log_rdma_mr(ERR, "invalidate failed status=%x\n", wc->status);
+@@ -2504,8 +2504,8 @@ int smbd_deregister_mr(struct smbd_mr *smbdirect_mr)
+ 		/* Need to finish local invalidation before returning */
+ 		wr = &smbdirect_mr->inv_wr;
+ 		wr->opcode = IB_WR_LOCAL_INV;
+-		smbdirect_mr->cqe.done = local_inv_done;
+-		wr->wr_cqe = &smbdirect_mr->cqe;
++		smbdirect_mr->inv_cqe.done = local_inv_done;
++		wr->wr_cqe = &smbdirect_mr->inv_cqe;
+ 		wr->num_sge = 0;
+ 		wr->ex.invalidate_rkey = smbdirect_mr->mr->rkey;
+ 		wr->send_flags = IB_SEND_SIGNALED;
+diff --git a/fs/smb/client/smbdirect.h b/fs/smb/client/smbdirect.h
+index a1fbeed92b192..9ba843ec94627 100644
+--- a/fs/smb/client/smbdirect.h
++++ b/fs/smb/client/smbdirect.h
+@@ -295,7 +295,14 @@ struct smbd_mr {
+ 		struct ib_reg_wr	wr;
+ 		struct ib_send_wr	inv_wr;
+ 	};
+-	struct ib_cqe		cqe;
++	/*
++	 * Separate completion entries for IB_WR_REG_MR and IB_WR_LOCAL_INV:
++	 * smbd_deregister_mr() can post the LOCAL_INV before the REG_MR
++	 * completion was polled, and with a shared entry that completion
++	 * would then already run the LOCAL_INV handler.
++	 */
++	struct ib_cqe		reg_cqe;
++	struct ib_cqe		inv_cqe;
+ 	bool			need_invalidate;
+ 	struct completion	invalidate_done;
+ };
+-- 
+2.53.0
+

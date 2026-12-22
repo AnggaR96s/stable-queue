@@ -1,0 +1,196 @@
+From 2c7dcd27351715245298c847ba2afca51e0245aa Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Tue, 10 Nov 2026 19:23:57 -0600
+Subject: pmdomain: mediatek: Don't power cycle domains on probe deferral
+
+From: Ryan Brue <ryanbrue.dev@gmail.com>
+
+[ Upstream commit ce02e68b40f92d86395a39d5f2a096295151e3d1 ]
+
+scpsys_add_one_domain() powers each domain on as soon as it is added,
+before the probe has looked up the supplies and clocks of the domains
+after it. When one of those is not available yet the probe defers, and
+the cleanup powers off every domain added so far, whatever state it was
+found in. The retry then powers them all on again.
+
+A bootloader that leaves the display scanning out does not survive
+that. On the Amazon Fire HD 10 (MT8173), mfg_async's domain-supply comes
+from the MT6397 PMIC, which registers after the power controller first
+probes, and power cycling the MM domain under the running display hangs
+the SoC on almost every boot.
+
+Power the domains on only once all of them have been added, so that a
+deferral leaves the hardware as it was found, and on cleanup power off
+only the domains this probe has turned on.
+
+Fixes: 59b644b01cf4 ("soc: mediatek: Add MediaTek SCPSYS power domains")
+Cc: stable@vger.kernel.org
+Signed-off-by: Ryan Brue <ryanbrue.dev@gmail.com>
+Signed-off-by: Ulf Hansson <ulfh@kernel.org>
+[ sashal: Added two private fields to replace missing upstream domain registration order tracking. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/pmdomain/mediatek/mtk-pm-domains.c | 71 +++++++++++++++-------
+ 1 file changed, 49 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/pmdomain/mediatek/mtk-pm-domains.c b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+index 85b96d9d2ab57..d5eea2541a5da 100644
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -54,6 +54,8 @@ struct scpsys {
+ 	struct regmap *base;
+ 	const struct scpsys_soc_data *soc_data;
+ 	struct genpd_onecell_data pd_data;
++	u8 *added_pds_idx;
++	u8 num_added_pds;
+ 	struct generic_pm_domain *domains[];
+ };
+ 
+@@ -422,25 +424,12 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
+ 		pd->subsys_clks[i].clk = clk;
+ 	}
+ 
+-	/*
+-	 * Initially turn on all domains to make the domains usable
+-	 * with !CONFIG_PM and to get the hardware in sync with the
+-	 * software.  The unused domains will be switched off during
+-	 * late_init time.
+-	 */
+ 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF)) {
+ 		if (scpsys_domain_is_on(pd))
+ 			dev_warn(scpsys->dev,
+ 				 "%pOF: A default off power domain has been ON\n", node);
+-	} else {
+-		ret = scpsys_power_on(&pd->genpd);
+-		if (ret < 0) {
+-			dev_err(scpsys->dev, "%pOF: failed to power on domain: %d\n", node, ret);
+-			goto err_put_subsys_clocks;
+-		}
+-
+-		if (MTK_SCPD_CAPS(pd, MTK_SCPD_ALWAYS_ON))
+-			pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
++	} else if (MTK_SCPD_CAPS(pd, MTK_SCPD_ALWAYS_ON)) {
++		pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
+ 	}
+ 
+ 	if (scpsys->domains[id]) {
+@@ -466,6 +455,7 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
+ 	else
+ 		pm_genpd_init(&pd->genpd, NULL, false);
+ 
++	scpsys->added_pds_idx[scpsys->num_added_pds++] = id;
+ 	scpsys->domains[id] = &pd->genpd;
+ 
+ 	return scpsys->pd_data.domains[id];
+@@ -531,7 +521,7 @@ static int scpsys_add_subdomain(struct scpsys *scpsys, struct device_node *paren
+ 	return ret;
+ }
+ 
+-static void scpsys_remove_one_domain(struct scpsys_domain *pd)
++static void scpsys_remove_one_domain(struct scpsys_domain *pd, bool powered_on)
+ {
+ 	int ret;
+ 
+@@ -555,7 +545,7 @@ static void scpsys_remove_one_domain(struct scpsys_domain *pd)
+ 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF))
+ 		goto put_clocks;
+ 
+-	if (scpsys_domain_is_on(pd))
++	if (powered_on)
+ 		scpsys_power_off(&pd->genpd);
+ 
+ put_clocks:
+@@ -563,17 +553,19 @@ static void scpsys_remove_one_domain(struct scpsys_domain *pd)
+ 	clk_bulk_put(pd->num_subsys_clks, pd->subsys_clks);
+ }
+ 
+-static void scpsys_domain_cleanup(struct scpsys *scpsys)
++static void scpsys_domain_cleanup(struct scpsys *scpsys, u8 num_powered)
+ {
+ 	struct generic_pm_domain *genpd;
+ 	struct scpsys_domain *pd;
+ 	int i;
+ 
+-	for (i = scpsys->pd_data.num_domains - 1; i >= 0; i--) {
+-		genpd = scpsys->pd_data.domains[i];
++	for (i = scpsys->num_added_pds - 1; i >= 0; i--) {
++		u8 pd_idx = scpsys->added_pds_idx[i];
++
++		genpd = scpsys->pd_data.domains[pd_idx];
+ 		if (genpd) {
+ 			pd = to_scpsys_domain(genpd);
+-			scpsys_remove_one_domain(pd);
++			scpsys_remove_one_domain(pd, i < num_powered);
+ 		}
+ 	}
+ }
+@@ -622,6 +614,7 @@ static int scpsys_probe(struct platform_device *pdev)
+ 	struct device_node *node;
+ 	struct device *parent;
+ 	struct scpsys *scpsys;
++	u8 num_powered_pds = 0;
+ 	int ret;
+ 
+ 	soc = of_device_get_match_data(&pdev->dev);
+@@ -652,6 +645,12 @@ static int scpsys_probe(struct platform_device *pdev)
+ 		return PTR_ERR(scpsys->base);
+ 	}
+ 
++	/* Keep probe order so parents power on first and are removed last. */
++	scpsys->added_pds_idx = devm_kmalloc_array(dev, soc->num_domains,
++						   sizeof(*scpsys->added_pds_idx), GFP_KERNEL);
++	if (!scpsys->added_pds_idx)
++		return -ENOMEM;
++
+ 	ret = -ENODEV;
+ 	for_each_available_child_of_node(np, node) {
+ 		struct generic_pm_domain *domain;
+@@ -675,16 +674,44 @@ static int scpsys_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	/*
++	 * Initially turn on all domains to make the domains usable
++	 * with !CONFIG_PM and to get the hardware in sync with the
++	 * software.  The unused domains will be switched off during
++	 * late_init time.
++	 *
++	 * Do this only once every domain has got its supply and clocks,
++	 * so that a probe deferral leaves the hardware as it was found:
++	 * the bootloader may still be using a domain that is already on.
++	 */
++	for (; num_powered_pds < scpsys->num_added_pds; num_powered_pds++) {
++		u8 pd_idx = scpsys->added_pds_idx[num_powered_pds];
++		struct scpsys_domain *pd;
++
++		pd = to_scpsys_domain(scpsys->domains[pd_idx]);
++		if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF))
++			continue;
++
++		ret = pd->genpd.power_on(&pd->genpd);
++		if (ret < 0) {
++			dev_err(dev, "%s: failed to power on domain: %d\n",
++				pd->genpd.name, ret);
++			goto err_cleanup_domains;
++		}
++	}
++
+ 	ret = of_genpd_add_provider_onecell(np, &scpsys->pd_data);
+ 	if (ret) {
+ 		dev_err(dev, "failed to add provider: %d\n", ret);
+ 		goto err_cleanup_domains;
+ 	}
+ 
++	devm_kfree(dev, scpsys->added_pds_idx);
++	scpsys->added_pds_idx = NULL;
+ 	return 0;
+ 
+ err_cleanup_domains:
+-	scpsys_domain_cleanup(scpsys);
++	scpsys_domain_cleanup(scpsys, num_powered_pds);
+ 	return ret;
+ }
+ 
+-- 
+2.53.0
+

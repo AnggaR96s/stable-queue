@@ -1,0 +1,80 @@
+From cf43b7448b52c6a6a9e1e4d6fdc13fd740d78a71 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Sat, 31 Oct 2026 04:39:25 +0800
+Subject: drm/amdgpu: unlink userptr bo_vas under the notifier_lock
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+From: Jesse Zhang <Jesse.Zhang@amd.com>
+
+[ Upstream commit 07b8608a4c3564bde3d4e48a4cf5ed0ea099d037 ]
+
+The userptr MMU notifier walks bo->vm_bo under notifier_lock, but
+amdgpu_vm_bo_del() removes and frees entries with only the BO and VM
+reservations held. Concurrent invalidation can access a freed bo_va.
+
+On Navi48, racing userptr BO close with MADV_DONTNEED triggers:
+
+  BUG: KASAN: slab-use-after-free in amdgpu_vm_bo_needs_update
+   amdgpu_vm_bo_invalidate
+   amdgpu_hmm_invalidate_gfx
+   __mmu_notifier_invalidate_range_start
+   zap_vma_range_batched
+   madvise_vma_behavior
+
+  Freed by:
+   kfree
+   amdgpu_vm_bo_del
+   amdgpu_gem_object_close
+   drm_gem_close_ioctl
+
+Take notifier_lock when unlinking userptr bo_vas to serialize with
+the notifier.
+
+Fixes: b6444d1bcbc3 ("drm/amdgpu: fix calling VM invalidation in amdgpu_hmm_invalidate_gfx")
+Reviewed-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Jesse Zhang <Jesse.Zhang@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+(cherry picked from commit 2d5be782e120de8ab47542492d0a6d079dd45d0d)
+Cc: stable@vger.kernel.org
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index f6a3ac00733ad..4269d705b5d85 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -2194,10 +2194,18 @@ void amdgpu_vm_bo_del(struct amdgpu_device *adev,
+ 	dma_resv_assert_held(vm->root.bo->tbo.base.resv);
+ 
+ 	if (bo) {
++		/*
++		 * The MMU notifier of a userptr walks bo->vm_bo under the
++		 * notifier_lock, it can't take the BO reservation.
++		 */
++		bool userptr = amdgpu_ttm_tt_is_userptr(bo->tbo.ttm);
++
+ 		dma_resv_assert_held(bo->tbo.base.resv);
+ 		if (amdgpu_vm_is_bo_always_valid(vm, bo))
+ 			ttm_bo_set_bulk_move(&bo->tbo, NULL);
+ 
++		if (userptr)
++			mutex_lock(&adev->notifier_lock);
+ 		for (base = &bo_va->base.bo->vm_bo; *base;
+ 		     base = &(*base)->next) {
+ 			if (*base != &bo_va->base)
+@@ -2207,6 +2215,8 @@ void amdgpu_vm_bo_del(struct amdgpu_device *adev,
+ 			*base = bo_va->base.next;
+ 			break;
+ 		}
++		if (userptr)
++			mutex_unlock(&adev->notifier_lock);
+ 	}
+ 
+ 	spin_lock(&vm->status_lock);
+-- 
+2.53.0
+

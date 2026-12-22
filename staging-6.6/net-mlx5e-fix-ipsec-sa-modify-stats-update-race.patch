@@ -1,0 +1,103 @@
+From d38126a6678258af53ba9e25c52e74a40111ecea Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Thu, 26 Nov 2026 23:56:07 +0200
+Subject: net/mlx5e: Fix IPsec SA modify/stats update race
+
+From: Jianbo Liu <jianbol@nvidia.com>
+
+[ Upstream commit c850df54aa7ea9c0c45c5de1bcea358b93e715a4 ]
+
+mlx5e_accel_ipsec_fs_modify() rule update races with
+mlx5e_xfrm_update_stats(): The former removes and recreates steering
+counters while the latter reads them.
+
+Fix that by:
+- moving the eswitch RX mapped id into struct mlx5e_ipsec_rule so
+  everything related to rule creation is in the same struct.
+- swap the pointer to it under x->lock to avoid the race.
+
+Discovered by Sashiko. Not reproduced. Tested on ConnectX-7 (fw
+28.48.1000) under KASAN and lockdep: 10k neighbour updates, each one
+rebuilding the rules, with concurrent SA dumps and traffic. No splat,
+no packet loss.
+
+Fixes: b2f7b01d36a9 ("net/mlx5e: Simulate missing IPsec TX limits hardware functionality")
+Signed-off-by: Jianbo Liu <jianbol@nvidia.com>
+Reviewed-by: Cosmin Ratiu <cratiu@nvidia.com>
+Signed-off-by: Tariq Toukan <tariqt@nvidia.com>
+Link: https://patch.msgid.link/20261126215614.792598-4-tariqt@nvidia.com
+Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+[ sashal: Placed rx_mapped_id directly after fc because the upstream drop-counter fields are absent. ]
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.h   | 2 +-
+ .../net/ethernet/mellanox/mlx5/core/en_accel/ipsec_fs.c    | 7 +++++--
+ drivers/net/ethernet/mellanox/mlx5/core/esw/ipsec_fs.c     | 6 +++---
+ 3 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.h b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.h
+index bb8942b1a23d2..a485383497593 100644
+--- a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.h
++++ b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.h
+@@ -193,6 +193,7 @@ struct mlx5e_ipsec_rule {
+ 	struct mlx5_modify_hdr *modify_hdr;
+ 	struct mlx5_pkt_reformat *pkt_reformat;
+ 	struct mlx5_fc *fc;
++	u32 rx_mapped_id;
+ };
+ 
+ struct mlx5e_ipsec_miss {
+@@ -265,7 +266,6 @@ struct mlx5e_ipsec_sa_entry {
+ 	struct mlx5e_ipsec_work *work;
+ 	struct mlx5e_ipsec_dwork *dwork;
+ 	struct mlx5e_ipsec_limits limits;
+-	u32 rx_mapped_id;
+ 	u8 ctx[MLX5_ST_SZ_BYTES(ipsec_aso)];
+ };
+ 
+diff --git a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_fs.c b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_fs.c
+index 38d3914a631a2..d268c3585c8fb 100644
+--- a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_fs.c
++++ b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_fs.c
+@@ -2071,8 +2071,11 @@ void mlx5e_accel_ipsec_fs_modify(struct mlx5e_ipsec_sa_entry *sa_entry)
+ 	if (err)
+ 		return;
+ 
+-	mlx5e_accel_ipsec_fs_del_rule(sa_entry);
+-	memcpy(sa_entry, &sa_entry_shadow, sizeof(*sa_entry));
++	spin_lock_bh(&sa_entry->x->lock);
++	swap(sa_entry->ipsec_rule, sa_entry_shadow.ipsec_rule);
++	spin_unlock_bh(&sa_entry->x->lock);
++
++	mlx5e_accel_ipsec_fs_del_rule(&sa_entry_shadow);
+ }
+ 
+ bool mlx5e_ipsec_fs_tunnel_enabled(struct mlx5e_ipsec_sa_entry *sa_entry)
+diff --git a/drivers/net/ethernet/mellanox/mlx5/core/esw/ipsec_fs.c b/drivers/net/ethernet/mellanox/mlx5/core/esw/ipsec_fs.c
+index b5da1b11f156a..eedcdfbce9e5f 100644
+--- a/drivers/net/ethernet/mellanox/mlx5/core/esw/ipsec_fs.c
++++ b/drivers/net/ethernet/mellanox/mlx5/core/esw/ipsec_fs.c
+@@ -80,7 +80,7 @@ int mlx5_esw_ipsec_rx_setup_modify_header(struct mlx5e_ipsec_sa_entry *sa_entry,
+ 		goto err_header_alloc;
+ 	}
+ 
+-	sa_entry->rx_mapped_id = mapped_id;
++	sa_entry->ipsec_rule.rx_mapped_id = mapped_id;
+ 	flow_act->modify_hdr = modify_hdr;
+ 	flow_act->action |= MLX5_FLOW_CONTEXT_ACTION_MOD_HDR;
+ 
+@@ -95,9 +95,9 @@ void mlx5_esw_ipsec_rx_id_mapping_remove(struct mlx5e_ipsec_sa_entry *sa_entry)
+ {
+ 	struct mlx5e_ipsec *ipsec = sa_entry->ipsec;
+ 
+-	if (sa_entry->rx_mapped_id)
++	if (sa_entry->ipsec_rule.rx_mapped_id)
+ 		xa_erase_bh(&ipsec->rx_esw->ipsec_obj_id_map,
+-			    sa_entry->rx_mapped_id);
++			    sa_entry->ipsec_rule.rx_mapped_id);
+ }
+ 
+ int mlx5_esw_ipsec_rx_ipsec_obj_id_search(struct mlx5e_priv *priv, u32 id,
+-- 
+2.53.0
+
