@@ -1,0 +1,81 @@
+From 19157b81f22e4c49ce326c365cd3d22e9f07b51a Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Tue, 22 Dec 2026 13:22:25 +0000
+Subject: tcp: fall back to a copy at the folio refcount limit
+
+From: Chris Mason <mason@kernel.org>
+
+commit 165445225ae26ecacad0f43845006d4ac35f57ab upstream.
+
+nvme-tcp corrupts data on disk when writing a page that has reached the
+folio refcount limit.
+
+TCP can't take a reference on such a page, so sendmsg(MSG_SPLICE_PAGES)
+fails with -EFAULT, even though a copy would work. nvme-tcp then gives
+up in the middle of a PDU, and the target takes the next PDUs for the
+rest of the data. Other senders, such as iscsi_tcp and libceph, drop the
+connection.
+
+skb_splice_from_iter() has no socket to allocate from or wait on, so the
+fix used here is to switch to TCP's existing copy path. Zerocopy TLS
+offload still gets the error, which it needs to limit its own page
+references.
+
+nvme-tcp mishandles other send errors the same way, and that needs a
+separate fix.
+
+Found by LLM code inspection, and confirmed with LLM generated
+reproducers on an unmodified kernel. Fixed by LLM, and tested with
+the reproducers and existing kernel selftests.
+
+Fixes: 7cdb6670b716 ("net: skbuff: limit folio refcount when splicing pages into skbs")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Acked-by: Christoph Hellwig <hch@lst.de>
+Link: https://patch.msgid.link/20261211172730.32051-1-mason@kernel.org
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+[ Backport to 6.1.y: 6.1's tcp_sendmsg_locked() does not implement
+  MSG_SPLICE_PAGES (the flag exists and udp, tcp_bpf, espintcp and
+  siw set it, but those callers copy on this tree), so the refusal
+  surfaces as -EFAULT from tcp_build_frag() through
+  do_tcp_sendpages() in tcp_sendpage_locked(); fall back to the copy
+  path there via sock_no_sendpage_locked(), the same fallback this
+  function already uses when the device lacks scatter-gather.
+  do_tcp_sendpages() returns the error only when nothing was sent, so
+  the fallback resends the whole page. TLS never routes through
+  tcp_sendpage_locked() on 6.1 (tls_push_sg() calls
+  do_tcp_sendpages() directly), so the MSG_SENDPAGE_DECRYPTED check
+  is defensive only, kept to match upstream. ]
+Signed-off-by: Bjoern Doebel <doebel@amazon.de>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ net/ipv4/tcp.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/net/ipv4/tcp.c b/net/ipv4/tcp.c
+index 5f7d8c6f3b1ec..0262056d32505 100644
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -1149,12 +1149,19 @@ EXPORT_SYMBOL_GPL(do_tcp_sendpages);
+ int tcp_sendpage_locked(struct sock *sk, struct page *page, int offset,
+ 			size_t size, int flags)
+ {
++	int ret;
++
+ 	if (!(sk->sk_route_caps & NETIF_F_SG))
+ 		return sock_no_sendpage_locked(sk, page, offset, size, flags);
+ 
+ 	tcp_rate_check_app_limited(sk);  /* is sending application-limited? */
+ 
+-	return do_tcp_sendpages(sk, page, offset, size, flags);
++	ret = do_tcp_sendpages(sk, page, offset, size, flags);
++	/* TLS offload needs the error to limit its own page references. */
++	if (ret == -EFAULT && !(flags & MSG_SENDPAGE_DECRYPTED))
++		return sock_no_sendpage_locked(sk, page, offset, size, flags);
++
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(tcp_sendpage_locked);
+ 
+-- 
+2.53.0
+
