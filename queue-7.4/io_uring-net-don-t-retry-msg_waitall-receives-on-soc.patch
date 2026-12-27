@@ -1,0 +1,86 @@
+From a18c977196d4289d1cdebb3ff9090ce6b0373931 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Sat, 26 Dec 2026 03:42:31 +0000
+Subject: io_uring/net: don't retry MSG_WAITALL receives on SOCK_SEQPACKET
+
+From: Samridh <samridh@modal.com>
+
+Commit 7f8ecf0eea7b8508bc0abe0d9460f9da9663ca2c upstream.
+
+io_net_retry() lets io_recv() and io_recvmsg() retry a short MSG_WAITALL
+receive on SOCK_SEQPACKET as well as SOCK_STREAM. On a SOCK_SEQPACKET
+socket with records a short receive is a whole record, and recvmsg(2)
+returns it even with MSG_WAITALL. The retry appends the next record to
+the buffer instead.
+
+With records of 50 and 100 bytes queued on an AF_UNIX SOCK_SEQPACKET
+socket and a 120 byte buffer, recvmsg(2) returns 50, while
+IORING_OP_RECVMSG returns 120 and drops the last 30 bytes of the second
+record. If the second record is 70 bytes it fills the buffer, and a
+linked request runs although a short MSG_WAITALL receive fails links.
+With one record queued, the request waits for another record or EOF.
+
+Only retry short receives on SOCK_STREAM and AF_ALG. AF_ALG sockets are
+SOCK_SEQPACKET but have no records. An skcipher or aead recv(2) waits for
+the rest of the data, and io_uring needs the retry to do the same.
+
+Sends keep using io_net_retry(): kcm_sendmsg() can return a short count
+for a SOCK_SEQPACKET message and continue it on the next call.
+
+I wrote this patch with help from an AI coding assistant (Claude Code),
+then reviewed and tested it.
+
+Fixes: 7ba89d2af17a ("io_uring: ensure recv and recvmsg handle MSG_WAITALL correctly")
+Cc: stable@vger.kernel.org
+Signed-off-by: Samridh <samridh@modal.com>
+Link: https://patch.msgid.link/20261217-samridh-seqpacket-waitall-v2-1-8b677b928ef8@modal.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ io_uring/net.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/io_uring/net.c b/io_uring/net.c
+index e166da2d6433c..0eecfcc57341c 100644
+--- a/io_uring/net.c
++++ b/io_uring/net.c
+@@ -159,6 +159,18 @@ static bool io_net_retry(struct socket *sock, int flags)
+ 	return sock->type == SOCK_STREAM || sock->type == SOCK_SEQPACKET;
+ }
+ 
++/*
++ * A short SOCK_SEQPACKET receive is a whole record. Retrying it would append
++ * the next record. AF_ALG is SOCK_SEQPACKET without records and relies on
++ * the retry, so leave it as it was.
++ */
++static bool io_net_recv_retry(struct socket *sock, int flags)
++{
++	if (!(flags & MSG_WAITALL))
++		return false;
++	return sock->type == SOCK_STREAM || sock->sk->sk_family == AF_ALG;
++}
++
+ static void io_netmsg_iovec_free(struct io_async_msghdr *kmsg)
+ {
+ 	if (kmsg->vec.iovec)
+@@ -1126,7 +1138,7 @@ int io_recvmsg(struct io_kiocb *req, unsigned int issue_flags)
+ 			io_kbuf_recycle(req, sel.buf_list, issue_flags);
+ 			return IOU_RETRY;
+ 		}
+-		if (ret > 0 && io_net_retry(sock, flags) &&
++		if (ret > 0 && io_net_recv_retry(sock, flags) &&
+ 		    io_net_kbuf_can_retry(req, sel.buf_list, kmsg)) {
+ 			sr->done_io += ret;
+ 			/* msg_name and msg_namelen are filled in, leave them */
+@@ -1299,7 +1311,7 @@ int io_recv(struct io_kiocb *req, unsigned int issue_flags)
+ 			io_kbuf_recycle(req, sel.buf_list, issue_flags);
+ 			return IOU_RETRY;
+ 		}
+-		if (ret > 0 && io_net_retry(sock, flags) &&
++		if (ret > 0 && io_net_recv_retry(sock, flags) &&
+ 		    io_net_kbuf_can_retry(req, sel.buf_list, kmsg)) {
+ 			sr->len -= ret;
+ 			sr->buf += ret;
+-- 
+2.53.0
+

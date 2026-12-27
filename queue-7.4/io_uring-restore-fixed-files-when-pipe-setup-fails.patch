@@ -1,0 +1,102 @@
+From b263bc985b8a82a8dc9c48e649f30e19b12c73a0 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Sat, 26 Dec 2026 03:42:21 +0000
+Subject: io_uring: restore fixed files when pipe setup fails
+
+From: Shawn Shao <shawnq1@163.com>
+
+Commit de2d3e9987c79e8ba896ad99e94784a6a197165c upstream.
+
+When IORING_OP_PIPE replaces fixed-file slots and the caller supplies an
+invalid output pointer, the request returns -EFAULT after installing the
+pipe endpoints. The rollback removes those endpoints but does not restore
+the previous resource nodes, so subsequent operations on the old slots
+fail with -EBADF. Failure to install the second endpoint has the same
+partial-replacement problem.
+
+Keep references to the old nodes until the operation commits. On failure,
+remove installed endpoints and restore replaced nodes and the allocation
+hint; on success, release the saved references.
+
+Fixes: 53db8a71ecb4 ("io_uring: add support for IORING_OP_PIPE")
+Signed-off-by: Shawn Shao <shawnq1@163.com>
+Link: https://patch.msgid.link/20261214055756.835175-1-shawnq1@163.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ io_uring/openclose.c | 37 +++++++++++++++++++++++++++++++++----
+ 1 file changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/io_uring/openclose.c b/io_uring/openclose.c
+index 29fe31f16a2b2..6f8a14f5ce59c 100644
+--- a/io_uring/openclose.c
++++ b/io_uring/openclose.c
+@@ -348,8 +348,13 @@ static int io_pipe_fixed(struct io_kiocb *req, struct file **files,
+ {
+ 	struct io_pipe *p = io_kiocb_to_cmd(req, struct io_pipe);
+ 	struct io_ring_ctx *ctx = req->ctx;
++	struct io_rsrc_data *data = &ctx->file_table.data;
++	struct io_rsrc_node *old_nodes[2] = {};
++	unsigned int old_slots[2] = {};
++	unsigned long alloc_hint;
+ 	bool alloc_slot;
+ 	int ret, fds[2] = { -1, -1 };
++	unsigned int i;
+ 	int slot = p->file_slot;
+ 
+ 	if (p->flags & O_CLOEXEC)
+@@ -358,6 +363,17 @@ static int io_pipe_fixed(struct io_kiocb *req, struct file **files,
+ 	alloc_slot = slot == IORING_FILE_INDEX_ALLOC;
+ 
+ 	io_ring_submit_lock(ctx, issue_flags);
++	alloc_hint = ctx->file_table.alloc_hint;
++
++	if (!alloc_slot && slot > 0) {
++		old_slots[0] = slot - 1;
++		old_slots[1] = slot;
++		for (i = 0; i < ARRAY_SIZE(old_nodes); i++) {
++			old_nodes[i] = io_rsrc_node_lookup(data, old_slots[i]);
++			if (old_nodes[i])
++				old_nodes[i]->refs++;
++		}
++	}
+ 
+ 	ret = __io_fixed_fd_install(ctx, files[0], slot);
+ 	if (ret < 0)
+@@ -383,16 +399,29 @@ static int io_pipe_fixed(struct io_kiocb *req, struct file **files,
+ 	 * they must still hold what was put there.
+ 	 */
+ 	if (!copy_to_user(p->fds, fds, sizeof(fds))) {
++		for (i = 0; i < ARRAY_SIZE(old_nodes); i++) {
++			if (old_nodes[i])
++				io_put_rsrc_node(ctx, old_nodes[i]);
++		}
+ 		io_ring_submit_unlock(ctx, issue_flags);
+ 		return 0;
+ 	}
+ 
+ 	ret = -EFAULT;
+ err:
+-	if (fds[0] != -1)
+-		io_fixed_fd_remove(ctx, fds[0]);
+-	if (fds[1] != -1)
+-		io_fixed_fd_remove(ctx, fds[1]);
++	for (i = 0; i < ARRAY_SIZE(fds); i++) {
++		if (fds[i] != -1) {
++			io_fixed_fd_remove(ctx, fds[i]);
++			if (old_nodes[i]) {
++				data->nodes[old_slots[i]] = old_nodes[i];
++				io_file_bitmap_set(&ctx->file_table, old_slots[i]);
++				old_nodes[i] = NULL;
++			}
++		}
++		if (old_nodes[i])
++			io_put_rsrc_node(ctx, old_nodes[i]);
++	}
++	ctx->file_table.alloc_hint = alloc_hint;
+ 	io_ring_submit_unlock(ctx, issue_flags);
+ 	return ret;
+ }
+-- 
+2.53.0
+

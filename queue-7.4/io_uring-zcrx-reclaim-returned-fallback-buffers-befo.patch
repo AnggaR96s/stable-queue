@@ -1,0 +1,107 @@
+From 148fca913003f5c0bf7e096d3138045be462c56b Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Sat, 26 Dec 2026 03:42:14 +0000
+Subject: io_uring/zcrx: reclaim returned fallback buffers before ENOMEM
+
+From: Juanlu Herrero <juanlu@fastmail.com>
+
+Commit 86c489ce358876d47110174b2e5f637adfc0f5b5 upstream.
+
+Copy fallback can return `-ENOMEM` with an empty freelist even when
+reusable buffers are queued in the refill ring.
+
+Drain pending returns on an allocation miss and retry once. Drop
+`alloc_lock` before draining so buffer returns can acquire it.
+
+Link: https://github.com/jlhe97/liburing/commit/0509277390db1e25a340b7b5bf5dedb158c702f3
+Fixes: 825f2764919f ("io_uring/zcrx: implement device-less mode for zcrx")
+Cc: stable@vger.kernel.org
+Suggested-by: Yedidya Feldblum <yfeldblum@meta.com>
+Signed-off-by: Juanlu Herrero <juanlu@fastmail.com>
+Link: https://patch.msgid.link/20261123-b4-zcrx-fallback-reclaim-v1-1-17e9202cbc77@fastmail.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ io_uring/zcrx.c | 39 ++++++++++++++++++++++++++-------------
+ 1 file changed, 26 insertions(+), 13 deletions(-)
+
+diff --git a/io_uring/zcrx.c b/io_uring/zcrx.c
+index ed5e81434bd96..b026e10c50031 100644
+--- a/io_uring/zcrx.c
++++ b/io_uring/zcrx.c
+@@ -1521,17 +1521,12 @@ static void zcrx_return_buffers(netmem_ref *netmems, unsigned nr)
+ 	}
+ }
+ 
+-static int zcrx_flush_rq(struct io_ring_ctx *ctx, struct io_zcrx_ifq *zcrx,
+-			 struct zcrx_ctrl *ctrl)
++static void io_zcrx_flush_rq(struct io_zcrx_ifq *zcrx)
+ {
+-	struct zcrx_ctrl_flush_rq *frq = &ctrl->zc_flush;
+ 	netmem_ref netmems[ZCRX_FLUSH_BATCH];
+ 	unsigned total = 0;
+ 	unsigned nr;
+ 
+-	if (!mem_is_zero(&frq->__resv, sizeof(frq->__resv)))
+-		return -EINVAL;
+-
+ 	do {
+ 		struct zcrx_rq *rq = &zcrx->rq;
+ 
+@@ -1546,7 +1541,17 @@ static int zcrx_flush_rq(struct io_ring_ctx *ctx, struct io_zcrx_ifq *zcrx,
+ 			break;
+ 		cond_resched();
+ 	} while (nr == ZCRX_FLUSH_BATCH && total < zcrx->rq.nr_entries);
++}
++
++static int zcrx_flush_rq(struct io_ring_ctx *ctx, struct io_zcrx_ifq *zcrx,
++			 struct zcrx_ctrl *ctrl)
++{
++	struct zcrx_ctrl_flush_rq *frq = &ctrl->zc_flush;
++
++	if (!mem_is_zero(&frq->__resv, sizeof(frq->__resv)))
++		return -EINVAL;
+ 
++	io_zcrx_flush_rq(zcrx);
+ 	return 0;
+ }
+ 
+@@ -1660,20 +1665,28 @@ static struct net_iov *io_alloc_fallback_niov(struct io_zcrx_ifq *ifq)
+ {
+ 	struct net_iov *niov = NULL;
+ 	unsigned area_idx;
++	bool reclaimed = false;
+ 
+ 	if (!ifq->kern_readable)
+ 		return NULL;
+ 
+-	guard(spinlock_bh)(&ifq->alloc_lock);
+-
+-	for (area_idx = 0; area_idx < ifq->nr_areas; area_idx++) {
+-		niov = zcrx_get_free_niov(ifq->areas[area_idx]);
+-		if (niov) {
+-			page_pool_fragment_netmem(net_iov_to_netmem(niov), 1);
+-			return niov;
++retry:
++	scoped_guard(spinlock_bh, &ifq->alloc_lock) {
++		for (area_idx = 0; area_idx < ifq->nr_areas; area_idx++) {
++			niov = zcrx_get_free_niov(ifq->areas[area_idx]);
++			if (niov) {
++				page_pool_fragment_netmem(net_iov_to_netmem(niov), 1);
++				return niov;
++			}
+ 		}
+ 	}
+ 
++	if (!reclaimed) {
++		io_zcrx_flush_rq(ifq);
++		reclaimed = true;
++		goto retry;
++	}
++
+ 	return NULL;
+ }
+ 
+-- 
+2.53.0
+
