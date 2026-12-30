@@ -1,0 +1,77 @@
+From 37ad6e9613116a7a9490b828511ea6c4f3bdef72 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Fri, 18 Dec 2026 16:24:34 +0100
+Subject: ublk: don't skip a completed flush data request in ublk_cancel_cmd()
+
+From: Ming Lei <tom.leiming@gmail.com>
+
+[ Upstream commit a302f0c1a03d626d07a5058f6493350ad47f563e ]
+
+ublk_cancel_cmd() doesn't cancel a command whose request is started,
+because task work may be queued for it. A flush data request stays
+started after ublk ends it, while it waits for its post-flush, and
+ublk server can fetch its tag again meanwhile. The cancel callback
+then skips that command each time io_uring retries.
+
+So killing ublk server while emulated FUA writes are running hangs for
+ever: the commands of these tags are never canceled, ublk char device
+isn't released, the requests owned by the dead server aren't aborted,
+and the post-flush isn't issued while flush data requests are in
+flight:
+
+  kublk add -t loop -q 2 -d 16 -r 1 img
+  echo none > /sys/block/ublkb0/queue/scheduler
+  fio --name=fua --filename=/dev/ublkb0 --rw=randwrite --bs=4k \
+      --direct=1 --ioengine=io_uring --iodepth=8 --sync=dsync \
+      --time_based --runtime=30 &
+  sleep 1.5
+  kill -9 <pid of ublk server>
+
+No task work can be queued for a request which ublk has ended, and
+such a request is MQ_RQ_COMPLETE since the previous patch. Skip the
+command only if its request is in flight.
+
+Fixes: f40139fde527 ("ublk: fix race between io_uring_cmd_complete_in_task and ublk_cancel_cmd")
+Cc: stable@vger.kernel.org
+Reported-by: Jens Axboe <axboe@kernel.dk>
+Closes: https://lore.kernel.org/linux-block/50b5deea-2652-47b9-b299-49d369aa8195@kernel.dk/
+Signed-off-by: Ming Lei <tom.leiming@gmail.com>
+Link: https://patch.msgid.link/9172bc9fe8c44aecff68be1e6528be57c880ee58.1797605771.git.tom.leiming@gmail.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/block/ublk_drv.c | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/block/ublk_drv.c b/drivers/block/ublk_drv.c
+index 8b92bb0f285e8..1d90d0799018b 100644
+--- a/drivers/block/ublk_drv.c
++++ b/drivers/block/ublk_drv.c
+@@ -2824,17 +2824,20 @@ static void ublk_cancel_cmd(struct ublk_queue *ubq, u16 tag,
+ 		return;
+ 
+ 	/*
+-	 * Don't try to cancel this command if the request is started for
++	 * Don't try to cancel this command if the request is in flight for
+ 	 * avoiding race between io_uring_cmd_done() and
+ 	 * io_uring_cmd_complete_in_task().
+ 	 *
+-	 * Either the started request will be aborted via __ublk_abort_rq(),
+-	 * then this uring_cmd is canceled next time, or it will be done in
++	 * Either the request will be aborted via __ublk_abort_rq(), then
++	 * this uring_cmd is canceled next time, or it will be done in
+ 	 * task work function ublk_dispatch_req() because io_uring guarantees
+ 	 * that ublk_dispatch_req() is always called
++	 *
++	 * A completed request isn't in the way: ublk has ended it, and it
++	 * may wait for a post-flush while this command is fetched again.
+ 	 */
+ 	req = blk_mq_tag_to_rq(ub->tag_set.tags[ubq->q_id], tag);
+-	if (req && blk_mq_request_started(req) && req->tag == tag)
++	if (req && blk_mq_rq_state(req) == MQ_RQ_IN_FLIGHT && req->tag == tag)
+ 		return;
+ 
+ 	spin_lock(&ubq->cancel_lock);
+-- 
+2.53.0
+

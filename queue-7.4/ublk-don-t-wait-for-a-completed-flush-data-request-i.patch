@@ -1,0 +1,85 @@
+From de03bc66bcf30f31cd2c12ccb6e6b9b4e94322e6 Mon Sep 17 00:00:00 2001
+From: Sasha Levin <sashal@kernel.org>
+Date: Fri, 18 Dec 2026 16:24:33 +0100
+Subject: ublk: don't wait for a completed flush data request in STOP_DEV
+
+From: Ming Lei <tom.leiming@gmail.com>
+
+[ Upstream commit 6e20d7392e86ea14c6a3e20a83cce9c2220106ec ]
+
+On a recoverable device, STOP_DEV quiesces the queue and waits, with
+ub->mutex held, until no request is started.
+
+On a device with volatile cache but no FUA, a FUA write is done as the
+data, then a post-flush. Without I/O scheduler, the write keeps its tag
+after ublk ends the data, and stays MQ_RQ_IN_FLIGHT, since ublk doesn't
+end it through blk_mq_complete_request(). The post-flush can't be
+dispatched while the queue is quiesced, so STOP_DEV hangs for ever:
+
+  kublk add -t loop -r 1 img
+  echo none > /sys/block/ublkb0/queue/scheduler
+  fio --name=w --filename=/dev/ublkb0 --rw=randwrite --bs=4k \
+      --direct=1 --ioengine=io_uring --iodepth=8 --sync=dsync \
+      --time_based --runtime=60 &
+  kublk stop -n 0
+
+Mark a request complete before ending it, as blk_mq_complete_request()
+does, and wait only for the requests in flight. A batched request has
+no ->end_io, so it is never a flush data request. This also keeps the
+timeout handler, which kills the server of an unprivileged device, off
+such a write.
+
+Fixes: bbae8d1f526b ("ublk_drv: consider recovery feature in aborting mechanism")
+Cc: stable@vger.kernel.org
+Suggested-by: Josef Bacik <josef@bacik.io>
+Reported-by: Josef Bacik <josef@bacik.io>
+Closes: https://lore.kernel.org/linux-block/1797484374.ab37f673ca09@bacik.io/
+Signed-off-by: Ming Lei <tom.leiming@gmail.com>
+Link: https://patch.msgid.link/7c2c48e8129e8b2287a6df88830c87f14862137d.1797605771.git.tom.leiming@gmail.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+ drivers/block/ublk_drv.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/block/ublk_drv.c b/drivers/block/ublk_drv.c
+index 0699f22714fd4..23ca33e18d571 100644
+--- a/drivers/block/ublk_drv.c
++++ b/drivers/block/ublk_drv.c
+@@ -1562,8 +1562,14 @@ static inline struct ublk_uring_cmd_pdu *ublk_get_uring_cmd_pdu(
+ 	return io_uring_cmd_to_pdu(ioucmd, struct ublk_uring_cmd_pdu);
+ }
+ 
++/*
++ * Mark the request complete before ending it, as blk_mq_complete_request()
++ * does: a flush data request isn't freed here but waits for its post-flush,
++ * and mustn't look in flight meanwhile.
++ */
+ static void ublk_end_request(struct request *req, blk_status_t error)
+ {
++	blk_mq_set_request_complete(req);
+ 	local_bh_disable();
+ 	blk_mq_end_request(req, error);
+ 	local_bh_enable();
+@@ -1629,6 +1635,8 @@ static inline void __ublk_complete_rq(struct request *req, struct ublk_io *io,
+ 	else if (likely(!blk_should_fake_timeout(req->q))) {
+ 		if (blk_mq_add_to_batch(req, iob, false, blk_mq_end_request_batch))
+ 			return;
++		/* see ublk_end_request() */
++		blk_mq_set_request_complete(req);
+ 		__blk_mq_end_request(req, BLK_STS_OK);
+ 	}
+ 
+@@ -2983,7 +2991,8 @@ static bool ublk_check_inflight_rq(struct request *rq, void *data)
+ {
+ 	bool *idle = data;
+ 
+-	if (blk_mq_request_started(rq)) {
++	/* see ublk_end_request(): a completed request may wait for a flush */
++	if (blk_mq_rq_state(rq) == MQ_RQ_IN_FLIGHT) {
+ 		*idle = false;
+ 		return false;
+ 	}
+-- 
+2.53.0
+
